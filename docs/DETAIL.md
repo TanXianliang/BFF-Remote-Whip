@@ -6,12 +6,16 @@ Big Fat Fish Remote Whip (BFF-RW) adds a **BFF远程设置** section to Settings
 
 ### QR setup (recommended)
 
+**Account requirement:** the Feishu account used for scanning or manual credentials must be allowed to obtain app access tokens. Since October 2026, Feishu returns `21001` (Access denied due to platform policy) for apps created under a Feishu account signed in with a Doubao account, some restricted personal accounts, or accounts under a restrictive company policy. Such an app can be created and even published, but it cannot obtain a `tenant_access_token`, so the bot cannot come online or send messages. Use a personal Feishu account registered with a phone number or a company Feishu account instead; if that still fails, check the app status and API access restrictions in the Feishu developer console.
+
 1. Open **Settings → BFF远程设置** and click **扫码创建机器人** in the QR card.
 2. Scan the QR code with mobile Feishu and approve the creation and permissions on the confirmation page. The plugin uses Feishu's official `registerApp` device-authorization flow to prefill the app name「大肥鱼远程鞭打」, its description, the `im:message:send_as_bot` / `im:message:p2p_msg:readonly` scopes, and the `im.message.receive_v1` event.
 3. After you confirm, the plugin saves the returned App ID / App Secret, binds the scanning user's `open_id` as the only owner, and tries to enable **Connect via long connection** through the Feishu OpenAPI.
 4. Once the panel reports success and the bot is online, open the bot's private chat in Feishu and send `/status` or a normal message. No `/bind` code is needed.
 
-If the panel reports「未能自动开启事件长连接」, Feishu refused the automatic configuration. The credentials and owner binding are already saved and the bot stays disabled. Follow steps 1–4 of the manual setup below in the developer console (enable long connection, subscribe to the event, confirm permissions), then click **启用机器人** again in the panel.
+On `21001`, the plugin does not save credentials for the unusable app or bind its scanner as owner, and keeps a persistent「飞书账号受限」card in the panel; click **换账号重新扫码** to scan with another account. The created app can be deleted in the Feishu developer console.
+
+If the panel reports「未能自动开启事件长连接」, Feishu refused the automatic configuration. The credentials and owner binding are already saved and the bot stays disabled. Follow steps 1–4 of the manual setup below in the developer console (enable long connection, subscribe to the event, confirm permissions), then click **启用机器人** again in the panel. The warning clears automatically after a successful connection.
 
 ### Manual setup
 
@@ -43,4 +47,4 @@ Plain text is sent to the current conversation. Only private messages from the b
 
 ## Limits
 
-This version supports text input and synchronizes the assistant text, tool summaries, turn status, and reasoning when enabled. It does not yet upload images/files or render interactive approval cards. QR creation needs local access to Feishu's accounts service; if Feishu rejects the automatic event-subscription update, the long connection must be enabled manually in the developer console. Feishu's cloud processes every prompt and mirrored message.
+This version supports text input and synchronizes the assistant text, tool summaries, turn status, and reasoning when enabled. It does not yet upload images/files or render interactive approval cards. QR creation needs local access to Feishu's accounts service; if Feishu rejects the automatic event-subscription update, the long connection must be enabled manually in the developer console. If Feishu returns `21001` for the account (for example a Doubao-account login), the account cannot run bots and must be replaced with a permitted Feishu account or company app. Feishu's cloud processes every prompt and mirrored message.

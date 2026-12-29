@@ -442,6 +442,7 @@ assert.equal(qrDone.qr.warning, null);
 assert.equal(qrDone.bot.configured, true);
 assert.equal(qrDone.bot.enabled, true);
 assert.equal(qrDone.bot.ownerBound, true);
+assert.equal(qrDone.setupIssue, null);
 assert.equal(qrService.appId, 'cli_qr_smoke');
 assert.equal(qrService.appSecret, 'qr-secret-smoke');
 assert.equal(qrService.state.ownerOpenId, 'ou_qr_owner');
@@ -455,6 +456,7 @@ assert.equal(qrService.appId, '');
 assert.equal(qrService.state.ownerOpenId, null);
 assert.equal(qrService.state.ownerChatId, null);
 assert.equal(qrService.state.enabled, false);
+assert.equal(qrService.state.setupIssue, null);
 
 // If Feishu refuses automatic subscription configuration, the credentials and
 // scanner binding stay saved, but the bot remains disabled with a warning.
@@ -481,9 +483,110 @@ assert.match(qrWarnStatus.qr.warning, /subscription patch denied/);
 assert.equal(qrWarnStatus.bot.configured, true);
 assert.equal(qrWarnStatus.bot.enabled, false);
 assert.equal(qrWarnStatus.bot.ownerBound, true);
+assert.equal(qrWarnStatus.setupIssue.kind, 'config');
+assert.match(qrWarnStatus.setupIssue.message, /未能自动开启事件长连接/);
+assert.equal(qrWarnStatus.setupIssue.appId, 'cli_qr_warn');
 assert.equal(qrWarnService.state.ownerOpenId, 'ou_qr_warn');
 assert.equal(qrWarnService.state.enabled, false);
 assert.equal(qrWarnConnectCalls, 0);
+
+// Feishu policy refusal (21001): the app can be created but cannot obtain
+// credentials. Do not replace a working app, save unusable credentials, or
+// bind the scanner; keep the reason visible for a re-scan with another account.
+const qrPolicyService = new FeishuRemoteService(ctx);
+qrPolicyService.statePath = path.join(tempDir, 'qr-policy-state.json');
+let qrPolicyConnectCalls = 0;
+const policyError = () => Object.assign(
+  new Error('failed to get tenant_access_token, code: 21001, msg: Access denied due to platform policy. If you have questions, contact customer support for help.'),
+  { code: 21001 },
+);
+qrPolicyService._qrDataUrl = async () => 'data:image/png;base64,qr-policy';
+qrPolicyService._registerApp = async (options) => {
+  options.onQRCodeReady({ url: 'https://accounts.feishu.cn/?code=qr-policy', expireIn: 300 });
+  return {
+    client_id: 'cli_qr_policy',
+    client_secret: 'qr-policy-secret',
+    user_info: { open_id: 'ou_qr_policy' },
+  };
+};
+qrPolicyService._configureQrApp = async () => { throw policyError(); };
+qrPolicyService._connectBot = async () => { qrPolicyConnectCalls += 1; };
+assert.equal((await qrPolicyService.startQrSetup()).ok, true);
+await qrPolicyService.qrTask;
+const qrPolicyStatus = await qrPolicyService.status();
+assert.equal(qrPolicyStatus.qr.status, 'error');
+assert.match(qrPolicyStatus.qr.error, /21001/);
+assert.match(qrPolicyStatus.qr.error, /豆包/);
+assert.equal(qrPolicyStatus.setupIssue.kind, 'policy');
+assert.match(qrPolicyStatus.setupIssue.message, /21001/);
+assert.equal(qrPolicyStatus.setupIssue.appId, 'cli_qr_policy');
+assert.equal(qrPolicyStatus.bot.configured, false);
+assert.equal(qrPolicyStatus.bot.enabled, false);
+assert.equal(qrPolicyStatus.bot.ownerBound, false);
+assert.equal(qrPolicyService.appId, '');
+assert.equal(qrPolicyService.appSecret, '');
+assert.equal(qrPolicyService.state.ownerOpenId, null);
+assert.equal(qrPolicyService.state.enabled, false);
+assert.equal(qrPolicyConnectCalls, 0);
+
+// A later scan with a working account replaces the policy issue and connects.
+qrPolicyService._configureQrApp = async () => {};
+qrPolicyService._registerApp = async (options) => {
+  options.onQRCodeReady({ url: 'https://accounts.feishu.cn/?code=qr-policy-retry', expireIn: 300 });
+  return {
+    client_id: 'cli_qr_policy_retry',
+    client_secret: 'qr-policy-retry-secret',
+    user_info: { open_id: 'ou_qr_policy_retry' },
+  };
+};
+assert.equal((await qrPolicyService.startQrSetup()).ok, true);
+await qrPolicyService.qrTask;
+const qrPolicyRetry = await qrPolicyService.status();
+assert.equal(qrPolicyRetry.qr.status, 'success');
+assert.equal(qrPolicyRetry.setupIssue, null);
+assert.equal(qrPolicyRetry.bot.configured, true);
+assert.equal(qrPolicyRetry.bot.enabled, true);
+assert.equal(qrPolicyRetry.bot.ownerBound, true);
+assert.equal(qrPolicyService.appId, 'cli_qr_policy_retry');
+assert.equal(qrPolicyService.state.ownerOpenId, 'ou_qr_policy_retry');
+assert.equal(qrPolicyConnectCalls, 1);
+
+// Existing stored credentials are diagnosed once so the cause survives a
+// plugin reload or reopening the settings panel.
+const diagService = new FeishuRemoteService(ctx);
+diagService.statePath = path.join(tempDir, 'diag-state.json');
+diagService.appId = 'cli_diag_policy';
+diagService.appSecret = 'diag-secret';
+diagService._probeTenantToken = async () => { throw policyError(); };
+await diagService._diagnoseSetupIssue();
+assert.equal(diagService.state.setupIssue.kind, 'policy');
+assert.equal(diagService.state.setupIssue.appId, 'cli_diag_policy');
+const diagPersisted = JSON.parse(await import('node:fs/promises').then(fs => fs.readFile(diagService.statePath, 'utf8')));
+assert.equal(diagPersisted.setupIssue.kind, 'policy');
+
+// Enabling a policy-blocked app does not spin in reconnect; it reports 21001.
+const enablePolicyService = new FeishuRemoteService(ctx);
+enablePolicyService.statePath = path.join(tempDir, 'enable-policy-state.json');
+enablePolicyService.appId = 'cli_enable_policy';
+enablePolicyService.appSecret = 'enable-policy-secret';
+enablePolicyService._probeTenantToken = async () => { throw policyError(); };
+const enablePolicyResult = await enablePolicyService.setEnabled({ enabled: true });
+assert.equal(enablePolicyResult.ok, false);
+assert.match(enablePolicyResult.error, /21001/);
+assert.equal(enablePolicyService.state.enabled, false);
+assert.equal(enablePolicyService.state.setupIssue.kind, 'policy');
+
+// Manual credential replacement clears the warning and unbinds only when the
+// App ID actually changes.
+await diagService.saveCredentials({ appId: 'cli_manual_new', appSecret: 'manual-secret' });
+assert.equal(diagService.state.setupIssue, null);
+assert.equal(diagService.appId, 'cli_manual_new');
+diagService.state.ownerOpenId = 'ou_old_app_owner';
+await diagService.saveCredentials({ appId: 'cli_manual_new', appSecret: 'manual-secret-2' });
+assert.equal(diagService.state.ownerOpenId, 'ou_old_app_owner');
+await diagService.saveCredentials({ appId: 'cli_manual_other', appSecret: 'manual-secret-3' });
+assert.equal(diagService.state.ownerOpenId, null);
+assert.equal(diagService.state.ownerChatId, null);
 
 // Cancelling aborts the SDK polling and clears the pending QR session.
 const qrCancelService = new FeishuRemoteService(ctx);

@@ -73,6 +73,7 @@ function defaultState() {
     promptMode: 'queue',
     showTools: true,
     showReasoning: false,
+    setupIssue: null,
   };
 }
 
@@ -101,7 +102,23 @@ function cleanState(value) {
   next.promptMode = value.promptMode === 'steer' ? 'steer' : 'queue';
   next.showTools = value.showTools !== false;
   next.showReasoning = value.showReasoning === true;
+  next.setupIssue = cleanSetupIssue(value.setupIssue);
   return next;
+}
+
+function cleanSetupIssue(value) {
+  if (!value || typeof value !== 'object') return null;
+  const kind = value.kind === 'policy' || value.kind === 'config' || value.kind === 'bind'
+    ? value.kind
+    : null;
+  const message = typeof value.message === 'string' ? value.message.trim() : '';
+  if (!kind || !message) return null;
+  return {
+    kind,
+    message,
+    appId: typeof value.appId === 'string' && value.appId ? value.appId : null,
+    at: Number.isFinite(value.at) ? value.at : null,
+  };
 }
 
 function installRemoteMarkers(prototype) {
@@ -541,6 +558,11 @@ class FeishuRemoteService extends Service {
     if (this.state.enabled) {
       if (this.appId && this.appSecret) void this._connectBot();
       else this.lastError = '请填写并保存飞书应用的 App ID 与 App Secret。';
+    } else if (this.appId && this.appSecret && !this.state.setupIssue) {
+      // A disabled app may still be unusable (for example a QR-created app on
+      // an account that Feishu refuses to issue tokens to). Diagnose once in
+      // the background so reopening the panel explains why it is disabled.
+      void this._diagnoseSetupIssue();
     }
   }
 
@@ -890,6 +912,7 @@ class FeishuRemoteService extends Service {
         lastError: this.lastError,
       },
       qr: this._qrStatus(),
+      setupIssue: this.state.setupIssue ?? null,
       options: {
         promptMode: this.state.promptMode,
         showTools: this.state.showTools,
@@ -1004,6 +1027,10 @@ class FeishuRemoteService extends Service {
       this.lastError = null;
       this.reconnectAttempt = 0;
       if (this.state.ownerOpenId) this._applyChannelPolicy(channel);
+      if (this.state.setupIssue && this.state.setupIssue.kind !== 'bind' && this.state.ownerOpenId) {
+        this.state.setupIssue = null;
+        await this._saveState();
+      }
       this._refreshWatcher();
       this._log('info', `feishu-remote: connected to Feishu as ${this.botName || this.appId}`);
     } catch (error) {
@@ -1400,6 +1427,7 @@ class FeishuRemoteService extends Service {
     this.bindInvitation = null;
     this.state.ownerOpenId = message.senderId;
     this.state.ownerChatId = message.chatId;
+    if (this.state.setupIssue?.kind === 'bind') this.state.setupIssue = null;
     await this._saveState();
     this._applyChannelPolicy();
     this._refreshWatcher();
@@ -1959,6 +1987,71 @@ class FeishuRemoteService extends Service {
     return code && description ? `${code}: ${description}` : String(description);
   }
 
+  _isTenantPolicyError(error) {
+    if (Number(error?.code) === 21001) return true;
+    const candidates = [
+      error?.message,
+      error?.msg,
+      error?.description,
+      error?.response?.data?.msg,
+      error?.response?.data?.code,
+    ];
+    return candidates.some((value) => typeof value === 'string'
+      && (/\b21001\b/.test(value) || /access denied due to platform policy/i.test(value)));
+  }
+
+  _policyRefusedMessage(appId) {
+    const appLabel = appId ? `应用 ${appId} ` : '该应用';
+    return [
+      `飞书拒绝给${appLabel}发放访问凭证（错误码 21001，Access denied due to platform policy）。`,
+      '当前飞书账号无法运行机器人：常见于用豆包账号登录的飞书，或受企业安全策略限制的账号。',
+      '请改用手机号注册的个人版飞书或公司的飞书账号重新扫码；如果已经是个人版或公司账号，请在飞书开放平台检查应用状态并让管理员放行 API 访问。',
+      appId ? '这个应用已创建但无法运行，可在飞书开放平台删除。' : '',
+    ].filter(Boolean).join('');
+  }
+
+  async _probeTenantToken(appId, appSecret) {
+    const response = await fetch('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+      signal: this._signal(15000),
+    });
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      // Fall through to the HTTP error below.
+    }
+    if (!response.ok || payload?.code !== 0 || !payload?.tenant_access_token) {
+      const error = new Error(payload?.msg || `tenant_access_token request failed (HTTP ${response.status})`);
+      if (payload?.code !== undefined) error.code = payload.code;
+      throw error;
+    }
+    return payload.tenant_access_token;
+  }
+
+  async _diagnoseSetupIssue() {
+    const appId = this.appId;
+    const appSecret = this.appSecret;
+    if (!appId || !appSecret || this.disposed || this.state.setupIssue || this.state.enabled) return;
+    try {
+      await this._probeTenantToken(appId, appSecret);
+    } catch (error) {
+      if (!this._isTenantPolicyError(error)) return;
+      if (this.disposed || this.appId !== appId || this.appSecret !== appSecret
+        || this.state.setupIssue || this.state.enabled) return;
+      this.state.setupIssue = {
+        kind: 'policy',
+        message: this._policyRefusedMessage(appId),
+        appId,
+        at: Date.now(),
+      };
+      await this._saveState();
+      this._log('warn', `feishu-remote: stored app ${appId} cannot obtain a tenant token: ${errorMessage(error)}`);
+    }
+  }
+
   _registerApp(options) {
     return lark.registerApp(options);
   }
@@ -2055,9 +2148,33 @@ class FeishuRemoteService extends Service {
       session.error = '飞书没有返回应用凭据，请重新扫码。';
       return;
     }
+    // Configure before replacing the saved app. If the platform refuses to
+    // issue this app any token (21001), the app cannot run at all: do not
+    // overwrite working credentials or bind its scanner as the owner.
+    let configurationError = null;
+    try {
+      await this._configureQrApp(appId, appSecret);
+    } catch (error) {
+      if (this._isTenantPolicyError(error)) {
+        const message = this._policyRefusedMessage(appId);
+        session.status = 'error';
+        session.error = message;
+        session.warning = null;
+        session.image = null;
+        session.expiresAt = null;
+        session.completedAt = null;
+        session.controller = null;
+        this.state.setupIssue = { kind: 'policy', message, appId, at: Date.now() };
+        await this._saveState();
+        this._log('warn', `feishu-remote: QR-created app ${appId} cannot obtain a tenant token: ${errorMessage(error)}`);
+        return;
+      }
+      configurationError = error;
+    }
     if (this.channel !== null) await this._stopBot();
     await this._saveCredentials(appId, appSecret);
     let warning = null;
+    let issueKind = null;
     const openId = result?.user_info?.open_id;
     // A QR-created app is a new Feishu app, so every open_id / chat_id from
     // the previous app is invalid. Always reset the binding before recording
@@ -2069,18 +2186,19 @@ class FeishuRemoteService extends Service {
       this.state.ownerOpenId = openId;
     } else {
       warning = '飞书没有返回扫码用户的 open_id，请在下方生成绑定码并发送 /bind <绑定码>。';
+      issueKind = 'bind';
     }
-    let subscriptionConfigured = false;
-    try {
-      await this._configureQrApp(appId, appSecret);
-      subscriptionConfigured = true;
-    } catch (error) {
+    if (configurationError) {
       warning = [
         warning,
-        `应用已创建并保存凭据，但未能自动开启事件长连接：${errorMessage(error)}。请到飞书开发者后台为该应用开启「使用长连接接收事件」并订阅 im.message.receive_v1，确认私聊消息发送权限后再点击启用机器人。`,
+        `应用已创建并保存凭据，但未能自动开启事件长连接：${errorMessage(configurationError)}。请到飞书开发者后台为该应用开启「使用长连接接收事件」并订阅 im.message.receive_v1，确认私聊消息发送权限后再点击启用机器人。`,
       ].filter(Boolean).join('\n');
+      if (!issueKind) issueKind = 'config';
     }
-    this.state.enabled = subscriptionConfigured;
+    this.state.enabled = configurationError === null;
+    this.state.setupIssue = warning
+      ? { kind: issueKind ?? 'config', message: warning, appId, at: Date.now() }
+      : null;
     await this._saveState();
     session.status = 'success';
     session.warning = warning;
@@ -2089,7 +2207,7 @@ class FeishuRemoteService extends Service {
     session.expiresAt = null;
     session.completedAt = Date.now();
     this.bindFailureTimes = [];
-    if (subscriptionConfigured) {
+    if (this.state.enabled) {
       this._applyChannelPolicy();
       void this._connectBot();
     }
@@ -2158,8 +2276,24 @@ class FeishuRemoteService extends Service {
       const appId = String(request?.appId ?? '').trim();
       const appSecret = String(request?.appSecret ?? '').trim();
       if (!appId || !appSecret) throw new Error('App ID 和 App Secret 都不能为空');
+      const previousAppId = this.appId;
       this._cancelQrRegistration();
       await this._saveCredentials(appId, appSecret);
+      let stateChanged = false;
+      if (previousAppId && previousAppId !== appId) {
+        // open_id values are scoped to a single Feishu app. Switching to a
+        // different app invalidates the previous owner binding and chat.
+        this.state.ownerOpenId = null;
+        this.state.ownerChatId = null;
+        this.bindInvitation = null;
+        this.bindFailureTimes = [];
+        stateChanged = true;
+      }
+      if (this.state.setupIssue) {
+        this.state.setupIssue = null;
+        stateChanged = true;
+      }
+      if (stateChanged) await this._saveState();
       if (this.state.enabled) {
         if (this.channel !== null) await this._stopBot();
         void this._connectBot();
@@ -2176,6 +2310,17 @@ class FeishuRemoteService extends Service {
       if (!this.appId || !this.appSecret) throw new Error('请先保存 App ID 和 App Secret');
       if (this.botOnline && this.channel) {
         return { ok: true, message: `机器人已在线${this.botName || this.channel.botIdentity?.name ? `：${this.botName || this.channel.botIdentity?.name}` : ''}` };
+      }
+      try {
+        await this._probeTenantToken(this.appId, this.appSecret);
+      } catch (error) {
+        if (this._isTenantPolicyError(error)) {
+          const message = this._policyRefusedMessage(this.appId);
+          this.state.setupIssue = { kind: 'policy', message, appId: this.appId, at: Date.now() };
+          await this._saveState();
+          return { ok: false, error: message };
+        }
+        return { ok: false, error: `无法获取飞书访问凭证：${errorMessage(error)}` };
       }
       const probe = this._createChannel();
       try {
@@ -2196,6 +2341,22 @@ class FeishuRemoteService extends Service {
     try {
       const enabled = request?.enabled === true;
       if (enabled && (!this.appId || !this.appSecret)) throw new Error('请先保存 App ID 和 App Secret');
+      if (enabled) {
+        try {
+          await this._probeTenantToken(this.appId, this.appSecret);
+        } catch (error) {
+          if (this._isTenantPolicyError(error)) {
+            const message = this._policyRefusedMessage(this.appId);
+            this.state.enabled = false;
+            this.state.setupIssue = { kind: 'policy', message, appId: this.appId, at: Date.now() };
+            this.lastError = '飞书拒绝发放访问凭证（错误码 21001），机器人无法启用。';
+            await this._saveState();
+            this._log('warn', `feishu-remote: cannot enable app ${this.appId}: ${errorMessage(error)}`);
+            return { ok: false, error: message };
+          }
+          throw new Error(`无法获取飞书访问凭证：${errorMessage(error)}`);
+        }
+      }
       this.state.enabled = enabled;
       await this._saveState();
       if (enabled) {
@@ -2225,6 +2386,7 @@ class FeishuRemoteService extends Service {
       // next app (for example one created by scanning again) from binding.
       this.state.ownerOpenId = null;
       this.state.ownerChatId = null;
+      this.state.setupIssue = null;
       this.bindInvitation = null;
       this.bindFailureTimes = [];
       await this._saveState();

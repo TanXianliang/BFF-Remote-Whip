@@ -397,6 +397,7 @@ window.__ModuleLoader__.load({
         const configured = bot.configured;
         const isBusy = busy !== '';
         const qrSession = snap.qr || null;
+        const setupIssue = snap.setupIssue || null;
         const modelChoices = [];
         for (const group of snap.models?.groups ?? []) {
           for (const model of group.models ?? []) {
@@ -553,7 +554,9 @@ window.__ModuleLoader__.load({
         }
 
         const qrActive = Boolean(qrSession && (qrSession.status === 'starting' || qrSession.status === 'waiting'));
-        const showQrCard = !configured || qrActive || Boolean(qrSession && (qrSession.status === 'success' || qrSession.status === 'error'));
+        const showQrCard = qrActive || (!setupIssue && (
+          !configured || Boolean(qrSession && (qrSession.status === 'success' || qrSession.status === 'error'))
+        ));
         let qrCard = null;
         if (showQrCard) {
           let qrBody;
@@ -605,6 +608,31 @@ window.__ModuleLoader__.load({
           qrCard = h(Card, { title: '扫码创建机器人' }, qrBody);
         }
 
+        let issueCard = null;
+        if (setupIssue && !qrActive) {
+          const issueTitle = setupIssue.kind === 'policy'
+            ? '飞书账号受限，无法运行机器人'
+            : setupIssue.kind === 'config'
+              ? '长连接尚未配置完成'
+              : '需要绑定控制用户';
+          issueCard = h(Card, { title: issueTitle },
+            h('div', { className: 'fr-banner fr-warning', role: 'alert' }, setupIssue.message),
+            setupIssue.kind === 'policy'
+              ? h(React.Fragment, null,
+                  h('p', { className: 'fr-hint' },
+                    '请改用手机号注册的个人版飞书或公司的飞书账号重新扫码；如果当前已经是个人版或公司账号，请先在飞书开放平台确认应用未停用、API 访问未被管理员限制。也可以清除本机凭据后，手动填写一个可用应用的 App ID / App Secret。'),
+                  h('div', { className: 'fr-actions', style: { marginTop: '12px' } },
+                    h(Button, { kind: 'primary', disabled: isBusy, onClick: startQrSetup },
+                      busy === 'qr-start' ? '正在生成…' : '换账号重新扫码')),
+                )
+              : setupIssue.kind === 'config'
+                ? h('p', { className: 'fr-hint' },
+                    '按上面的提示在飞书开发者后台完成长连接和权限配置后，点击「启用机器人」；连接成功后面板会自动清除此提示。')
+                : h('p', { className: 'fr-hint' },
+                    '在下方生成绑定码，并在与机器人的私聊中发送 /bind <绑定码> 完成绑定。'),
+          );
+        }
+
         const connectionTab = h(React.Fragment, null,
           h(Card, { title: '机器人状态' },
             h('div', { className: 'fr-between' },
@@ -632,6 +660,7 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
+          issueCard,
           qrCard,
           h(Card, { title: '连接凭据' },
             configured && !editing
@@ -681,6 +710,9 @@ window.__ModuleLoader__.load({
                       }),
                     ),
                   ),
+                  configured
+                    ? h('p', { className: 'fr-hint' }, '更换为不同的 App ID 会解除现有的控制用户绑定，保存后需要重新绑定。')
+                    : null,
                   h('div', { className: 'fr-actions' },
                     h(Button, { kind: 'primary', disabled: isBusy, onClick: () => saveCredentials(true) },
                       busy === 'save-enable' ? '正在启用…' : '保存并启用'),
