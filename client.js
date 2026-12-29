@@ -357,7 +357,7 @@ window.__ModuleLoader__.load({
             h('style', null, STYLE),
             h('div', { className: 'fr-head' },
               h('h2', { className: 'fr-title' }, '大肥鱼远程鞭打'),
-              h('p', { className: 'fr-subtitle' }, '通过飞书私聊查看和控制本地 DSH 会话'),
+              h('p', { className: 'fr-subtitle' }, '通过飞书实时鞭打本地的大肥鱼，不让大肥鱼吃白饭'),
             ),
             error || loadError
               ? h('div', { className: 'fr-banner fr-error', role: 'alert', ref: errorRef }, error || loadError)
@@ -820,7 +820,7 @@ window.__ModuleLoader__.load({
           h('style', null, STYLE),
           h('div', { className: 'fr-head' },
             h('h2', { className: 'fr-title' }, '大肥鱼远程鞭打'),
-            h('p', { className: 'fr-subtitle' }, '通过飞书私聊实时查看和控制本地 DSH 会话'),
+            h('p', { className: 'fr-subtitle' }, '通过飞书实时鞭打本地的大肥鱼，不让大肥鱼吃白饭'),
           ),
           h('div', { className: 'fr-tabs', role: 'tablist', 'aria-label': '大肥鱼远程鞭打设置' },
             ...tabs.map(([id, label]) => h('button', {
