@@ -35,6 +35,8 @@ Clearing the local credentials also cancels any pending QR setup, stops the bot,
 - The card does not stream the assistant text, full reasoning, or raw tool output. Tool names and a brief reasoning summary can be toggled under Runtime settings.
 - On completion the card turns green and says「最终结果见下一条消息」, then the final conclusion arrives as a separate message. Cancellation, errors, and output-limit endings recolor the card and send a result note as the next message.
 - If Feishu rejects the interactive card, the plugin falls back to a plain-text progress message while still sending the final conclusion separately.
+- **Local conversation sync (on by default):** the currently selected conversation is watched continuously. Even turns started on the local PC are mirrored as progress cards, showing the「PC 输入」prompt line and any newly queued「PC 排队消息」, and their final conclusion is sent separately. Only the conversation selected in Feishu is followed; use `/use` to switch.
+- Send `/sync off` to stop mirroring local PC activity: in-flight local cards are frozen and no further local turns are pushed, while messages initiated from Feishu still receive normal replies. `/sync on` re-enables it; the same switch is in Runtime settings.
 
 ## Commands
 
@@ -47,6 +49,7 @@ Clearing the local credentials also cancels any pending QR setup, stops the bot,
 - `/reasoning` — list reasoning efforts for the current model; `/reasoning <number|id|default>` set.
 - `/permission` — list permission presets; `/permission <number|name>` set.
 - `/stop` — cancel the active turn.
+- `/sync` — show local-sync status; `/sync off` disables it and `/sync on` enables it.
 - `/queue <text>` or `/steer <text>` — send with an explicit delivery mode.
 - `/help` — show this list.
 
@@ -54,4 +57,4 @@ Plain text is sent to the current conversation. Only private messages from the b
 
 ## Limits
 
-This version supports text input and reports execution as a compact progress card plus a separate final-conclusion message. It does not yet upload images/files or render interactive approval cards. QR creation needs local access to Feishu's accounts service; if Feishu rejects the automatic event-subscription update, the long connection must be enabled manually in the developer console. If Feishu returns `21001` for the account (for example a Doubao-account login), the account cannot run bots and must be replaced with a permitted Feishu account or company app. Feishu's cloud processes every prompt and mirrored message.
+This version supports text input and reports execution as a compact progress card plus a separate final-conclusion message. Only the conversation selected in Feishu is synced; locally queued PC inputs appear as「PC 排队消息」while a turn runs, and the active prompt appears as「PC 输入」when that turn starts. It does not yet upload images/files or render interactive approval cards. QR creation needs local access to Feishu's accounts service; if Feishu rejects the automatic event-subscription update, the long connection must be enabled manually in the developer console. If Feishu returns `21001` for the account (for example a Doubao-account login), the account cannot run bots and must be replaced with a permitted Feishu account or company app. Feishu's cloud processes every prompt and mirrored message.

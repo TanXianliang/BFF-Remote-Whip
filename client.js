@@ -210,6 +210,7 @@ window.__ModuleLoader__.load({
       ['/reasoning [编号|档位|default]', '查看或设置当前模型的思考强度'],
       ['/permission [编号|名称]', '查看或设置当前会话的权限预设'],
       ['/stop', '停止当前轮次'],
+      ['/sync [on|off]', '开启或关闭同步 PC 端发起的本地对话活动（默认开启）'],
       ['/queue <文字>', '以排队方式发送消息'],
       ['/steer <文字>', '以 steer 方式发送消息'],
       ['/bind <绑定码>', '首次绑定控制用户'],
@@ -918,6 +919,16 @@ window.__ModuleLoader__.load({
               }),
               h('span', null, '在进度卡中显示思考摘要'),
             ),
+            h('label', { className: 'fr-check' },
+              h('input', {
+                type: 'checkbox',
+                checked: snap.options.syncLocal !== false,
+                disabled: isBusy,
+                onChange: event => void changeOption('syncLocal', event.target.checked),
+              }),
+              h('span', null, '同步本地 PC 端发起的对话活动（默认开启）'),
+            ),
+            h('p', { className: 'fr-hint' }, '关闭后不再同步 PC 端轮次和排队消息，但飞书发来的消息仍会正常回复；也可以发送 /sync off 或 /sync on 切换。'),
           ),
         );
 

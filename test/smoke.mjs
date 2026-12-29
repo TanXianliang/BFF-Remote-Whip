@@ -212,6 +212,7 @@ service.state = {
   promptMode: 'queue',
   showTools: true,
   showReasoning: true,
+  syncLocal: true,
 };
 const channel = new FakeChannel();
 service.channel = channel;
@@ -261,6 +262,7 @@ assert.match(calls.prompt[0].requestId, /^feishu-/);
 // A command reply works while the owner is bound.
 await service._handleCommand(ownerMessage('/help'), '/help');
 assert.match(channel.sent.at(-1).text, /\/permission/);
+assert.match(channel.sent.at(-1).text, /\/sync/);
 
 async function commandReply(command) {
   const before = channel.sent.length;
@@ -287,6 +289,12 @@ await commandReply('/new');
 assert.equal(calls.create.at(-1).workspaceId, 'ws-1');
 assert.match(await commandReply('/stop'), /停止/);
 assert.match(await commandReply('/bogus'), /未知命令/);
+assert.match(await commandReply('/sync'), /已开启/);
+assert.match(await commandReply('/sync off'), /已关闭/);
+assert.equal(service.state.syncLocal, false);
+assert.match(await commandReply('/sync on'), /已开启/);
+assert.equal(service.state.syncLocal, true);
+assert.equal((await service.status()).options.syncLocal, true);
 
 // Model / effort / permission commands call the native setters.
 await service._doSetModel('p', 'm2', catalog.groups[0].models[1].reasoning);
@@ -345,7 +353,8 @@ assert.match(finalCard, /权限：danger-full-access/);
 assert.match(finalCard, /✓ 执行工具（1 个）/);
 assert.match(finalCard, /✓ 整理结论/);
 assert.match(finalCard, /工具：bash/);
-assert.doesNotMatch(finalCard, /最终回答|临时输出|隐藏上下文|真实用户输入/);
+assert.match(finalCard, /PC 输入：真实用户输入/);
+assert.doesNotMatch(finalCard, /最终回答|临时输出|隐藏上下文/);
 const firstConclusion = channel.sent.at(-1);
 assert.equal(firstConclusion.kind, 'text');
 assert.equal(firstConclusion.text, '最终回答');
@@ -465,6 +474,99 @@ assert.match(fallbackChannel.sent[0].text, /最终结果见下一条消息/);
 assert.doesNotMatch(fallbackChannel.sent[0].text, /回退模式结论/);
 assert.equal(fallbackChannel.sent[1].kind, 'text');
 assert.equal(fallbackChannel.sent[1].text, '回退模式结论');
+
+// Local sync is on by default but can be switched off. With it off, PC turns
+// are silent while Feishu-originated prompts still receive cards and answers.
+// While it is on, a local turn shows the PC prompt and any queued PC inputs,
+// and turning it off abandons an in-flight local card without a conclusion.
+const syncChannel = new FakeChannel();
+const syncService = new FeishuRemoteService(ctx);
+syncService.statePath = path.join(tempDir, 'sync-state.json');
+syncService.channel = syncChannel;
+syncService.botOnline = true;
+syncService.botName = 'Test bot';
+syncService.state.enabled = true;
+syncService.state.ownerOpenId = 'ou_owner';
+syncService.state.ownerChatId = 'oc_chat';
+syncService.state.syncLocal = false;
+const syncGeneration = syncService.watcherGeneration;
+
+await syncService._onSessionEvent('sess-2', { type: 'turn/start', data: { turn: 1 } }, syncGeneration);
+await syncService._onSessionEvent('sess-2', {
+  type: 'user/message',
+  data: { source: { kind: 'user', rpcId: 'pc-uuid-1' }, content: [{ type: 'text', text: 'PC 端消息' }] },
+}, syncGeneration);
+await syncService._onSessionEvent('sess-2', {
+  type: 'assistant/message', data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'PC 端回答' }] } },
+}, syncGeneration);
+await syncService._onSessionEvent('sess-2', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, syncGeneration);
+assert.equal(syncChannel.sent.length, 0, 'local PC turns must be silent while syncLocal is off');
+
+await syncService._onSessionEvent('sess-2', { type: 'turn/start', data: { turn: 2 } }, syncGeneration);
+assert.equal(syncChannel.sent.length, 0);
+await syncService._onSessionEvent('sess-2', {
+  type: 'user/message',
+  data: { source: { kind: 'user', rpcId: 'feishu-uuid-2' }, content: [{ type: 'text', text: '来自飞书的消息' }] },
+}, syncGeneration);
+await new Promise(resolve => setTimeout(resolve, 20));
+assert.equal(syncChannel.sent.length, 1);
+assert.equal(syncChannel.sent[0].kind, 'card');
+assert.match(cardText(syncChannel.sent[0].card), /Test bot 正在执行/);
+assert.doesNotMatch(cardText(syncChannel.sent[0].card), /来自飞书的消息|PC 输入/);
+await syncService._onSessionEvent('sess-2', {
+  type: 'assistant/message', data: { turn: 2, step: 0, message: { content: [{ type: 'text', text: '飞书回答' }] } },
+}, syncGeneration);
+await syncService._onSessionEvent('sess-2', { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }, syncGeneration);
+assert.equal(syncChannel.sent.length, 2);
+assert.match(cardText(syncChannel.sent[0].card), /Test bot 任务已完成/);
+assert.equal(syncChannel.sent[1].kind, 'text');
+assert.equal(syncChannel.sent[1].text, '飞书回答');
+
+syncService.state.syncLocal = true;
+await syncService._onSessionEvent('sess-2', { type: 'turn/start', data: { turn: 3 } }, syncGeneration);
+assert.equal(syncChannel.sent.length, 3);
+const localCardId = syncChannel.sent.at(-1).id;
+await syncService._onSessionEvent('sess-2', {
+  type: 'user/message',
+  data: { source: { kind: 'user', rpcId: 'pc-uuid-3' }, content: [{ type: 'text', text: 'PC 新任务' }] },
+}, syncGeneration);
+await syncService._onSessionEvent('sess-2', {
+  type: 'agent/inbox/spliced',
+  data: {
+    target: 'next-turn', start: 0,
+    inserted: [{
+      source: { kind: 'user', rpcId: 'pc-uuid-4' },
+      content: [{ type: 'text', text: 'PC 排队任务' }],
+    }],
+  },
+}, syncGeneration);
+await syncService._onSessionEvent('sess-2', {
+  type: 'agent/inbox/spliced',
+  data: {
+    target: 'next-turn', start: 0,
+    inserted: [{
+      source: { kind: 'user', rpcId: 'feishu-queued-4' },
+      content: [{ type: 'text', text: '来自飞书的排队消息' }],
+    }],
+  },
+}, syncGeneration);
+await new Promise(resolve => setTimeout(resolve, 1300));
+const localCard = () => cardText(syncChannel.sent.find(item => item.id === localCardId).card);
+assert.match(localCard(), /PC 输入：PC 新任务/);
+assert.match(localCard(), /PC 排队消息：PC 排队任务/);
+assert.doesNotMatch(localCard(), /来自飞书的排队消息/);
+
+await syncService._doSetOptions({ syncLocal: false });
+assert.equal(syncService.state.syncLocal, false);
+assert.match(localCard(), /Test bot 任务已中止/);
+assert.match(localCard(), /已关闭本地对话同步/);
+const afterDisableCount = syncChannel.sent.length;
+await syncService._onSessionEvent('sess-2', {
+  type: 'assistant/message', data: { turn: 3, step: 0, message: { content: [{ type: 'text', text: '不应发送的本地结论' }] } },
+}, syncGeneration);
+await syncService._onSessionEvent('sess-2', { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } }, syncGeneration);
+assert.equal(syncChannel.sent.length, afterDisableCount);
+assert.doesNotMatch(localCard(), /任务已完成|不应发送的本地结论/);
 
 // Wire calls from a non-owner principal are refused by the plugin guard.
 ctx.invocation = { peer: { principal: { kind: 'guest' } } };

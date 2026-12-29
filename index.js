@@ -28,6 +28,7 @@ import {
   formatDuration,
   reasoningOfMessage,
   shortId,
+  textOfContent,
   textOfMessage,
   turnEndText,
 } from './format.js';
@@ -71,6 +72,7 @@ function defaultState() {
     promptMode: 'queue',
     showTools: true,
     showReasoning: false,
+    syncLocal: true,
     setupIssue: null,
   };
 }
@@ -100,6 +102,7 @@ function cleanState(value) {
   next.promptMode = value.promptMode === 'steer' ? 'steer' : 'queue';
   next.showTools = value.showTools !== false;
   next.showReasoning = value.showReasoning === true;
+  next.syncLocal = value.syncLocal !== false;
   next.setupIssue = cleanSetupIssue(value.setupIssue);
   return next;
 }
@@ -173,7 +176,10 @@ class LiveTurn {
     this.permissionLabel = permissionLabel || '—';
     this.startedAt = Date.now();
     this.finishedAt = null;
-    this.userTexts = [];
+    this.origin = null;
+    this.promptText = '';
+    this.promptRpcId = '';
+    this.queuedMessages = new Map();
     this.tools = [];
     this.finalSteps = new Map();
     this.reasoningByStep = new Map();
@@ -185,12 +191,15 @@ class LiveTurn {
     this.timer = null;
     this.chain = Promise.resolve();
     this.ready = Promise.resolve();
+    this.started = false;
     this.closed = false;
     this.endReason = null;
   }
 
   async start() {
+    if (this.started || this.closed) return;
     if (!this.service._canDeliver()) return;
+    this.started = true;
     this.ready = (async () => {
       const card = this._renderProgressCard();
       try {
@@ -213,6 +222,16 @@ class LiveTurn {
       }
     })();
     await this.ready;
+  }
+
+  _shouldMirror() {
+    if (this.origin === 'feishu') return true;
+    return this.service.state.syncLocal !== false;
+  }
+
+  async startIfNeeded() {
+    if (this.started || this.closed || !this._shouldMirror()) return;
+    await this.start();
   }
 
   onStreamFrame(frame) {
@@ -254,15 +273,11 @@ class LiveTurn {
     const data = event?.data ?? {};
     switch (event?.type) {
       case 'user/message': {
-        // Only human user messages are mirrored as "你：…". Agent injections
-        // (skills, goal continuations, schedules, file-change notices) also
-        // travel as user/message with a non-user source kind.
-        if (data?.source?.kind !== 'user') return;
-        const text = textOfMessage(data).trim();
-        if (!text) return;
-        this.userTexts.push(text);
-        if (this.userTexts.length > 2) this.userTexts.shift();
-        this._schedule();
+        this._handleUserMessage(data);
+        return;
+      }
+      case 'agent/inbox/spliced': {
+        this._handleInboxSpliced(data);
         return;
       }
       case 'assistant/message': {
@@ -315,6 +330,57 @@ class LiveTurn {
       default:
         return;
     }
+  }
+
+  _handleUserMessage(data) {
+    if (data?.source?.kind !== 'user') return;
+    const text = textOfMessage(data).trim();
+    const rpcId = typeof data.source.rpcId === 'string' ? data.source.rpcId : '';
+    const origin = rpcId.startsWith('feishu-') ? 'feishu' : 'local';
+    if (this.origin === null) this.origin = origin;
+    if (!this.promptText && text) {
+      this.promptText = text;
+      this.promptRpcId = rpcId;
+    } else if (text && !rpcId.startsWith('feishu-') && this.service.state.syncLocal !== false) {
+      const key = rpcId || text;
+      if (!this.queuedMessages.has(key)) {
+        this.queuedMessages.set(key, { label: 'PC 追加消息', text });
+      }
+    }
+    if (this.promptRpcId && this.queuedMessages.has(this.promptRpcId)) {
+      this.queuedMessages.delete(this.promptRpcId);
+    }
+    if (!this.started) {
+      if (this._shouldMirror()) void this.startIfNeeded();
+      return;
+    }
+    if (!this._shouldMirror()) {
+      if (!this.closed) void this.abandon('已关闭本地对话同步。');
+      return;
+    }
+    this._schedule();
+  }
+
+  _handleInboxSpliced(data) {
+    if (this.service.state.syncLocal === false) return;
+    const inserted = Array.isArray(data?.inserted) ? data.inserted : [];
+    let changed = false;
+    for (const item of inserted) {
+      const source = item?.source;
+      if (source?.kind !== 'user') continue;
+      const rpcId = typeof source.rpcId === 'string' ? source.rpcId : '';
+      if (rpcId.startsWith('feishu-')) continue;
+      const text = textOfContent(item.content).trim();
+      if (!text) continue;
+      const key = rpcId || text;
+      if (this.queuedMessages.has(key) || key === this.promptRpcId) continue;
+      this.queuedMessages.set(key, {
+        label: data?.target === 'next-step' ? 'PC 追加消息' : 'PC 排队消息',
+        text,
+      });
+      changed = true;
+    }
+    if (changed && this.started) this._schedule();
   }
 
   seedFromSnapshot(records, activeAttempt) {
@@ -432,16 +498,28 @@ class LiveTurn {
       `权限：${this.permissionLabel}`,
     ];
     const stats = this._toolStats();
-    const sections = [meta.join('\n'), '', this._progressSteps(final).join('\n')];
+    const inputLines = [];
+    if (this.origin === 'local' && this.promptText) {
+      inputLines.push(`PC 输入：${clipLine(this.promptText, 140)}`);
+    }
+    const queued = [...this.queuedMessages.values()];
+    for (const item of queued.slice(-2)) {
+      inputLines.push(`${item.label}：${clipLine(item.text, 140)}`);
+    }
+    if (queued.length > 2) inputLines.push(`另有 ${queued.length - 2} 条排队/追加消息`);
+
+    const sections = [meta.join('\n')];
+    if (inputLines.length > 0) sections.push(inputLines.join('\n'));
+    sections.push(this._progressSteps(final).join('\n'));
     if (this.service.state.showTools && stats.names.length > 0) {
-      sections.push('', `工具：${stats.names.join('、')}`);
+      sections.push(`工具：${stats.names.join('、')}`);
     }
     if (this.service.state.showReasoning) {
       const reasoning = clipLine(this._currentReasoning(), 180);
-      if (reasoning) sections.push('', `思考摘要：${reasoning}`);
+      if (reasoning) sections.push(`思考摘要：${reasoning}`);
     }
-    sections.push('', this._progressFooter(final, abandonedNote));
-    return sections.join('\n');
+    sections.push(this._progressFooter(final, abandonedNote));
+    return sections.join('\n\n');
   }
 
   _renderProgressCard({ final = false, abandonedNote = null } = {}) {
@@ -548,6 +626,7 @@ class LiveTurn {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (!this.started) return;
     await this.ready;
     await this.chain;
     if (!this.service.channel) return;
@@ -568,6 +647,7 @@ class LiveTurn {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (!this.started) return;
     await this.ready;
     await this.chain;
     if (!this.service.channel) return;
@@ -983,6 +1063,7 @@ class FeishuRemoteService extends Service {
         promptMode: this.state.promptMode,
         showTools: this.state.showTools,
         showReasoning: this.state.showReasoning,
+        syncLocal: this.state.syncLocal !== false,
       },
       workspaces: workspaces.map(workspace => ({
         id: workspace.id,
@@ -1390,7 +1471,7 @@ class FeishuRemoteService extends Service {
       });
       tracker.seedFromSnapshot(sameTurn, activeAttempt);
     }
-    await tracker.start();
+    await tracker.startIfNeeded();
   }
 
   async _onSessionEvent(sessionId, event, generation) {
@@ -1407,7 +1488,7 @@ class FeishuRemoteService extends Service {
         ...meta,
       });
       this.liveTurns.set(String(turn), tracker);
-      await tracker.start();
+      await tracker.startIfNeeded();
       return;
     }
     if (event.type === 'turn/end') {
@@ -1423,7 +1504,7 @@ class FeishuRemoteService extends Service {
       for (const tracker of this.liveTurns.values()) {
         if (tracker.turn === turn) tracker.onEvent(event);
       }
-    } else if (event.type === 'user/message') {
+    } else if (event.type === 'user/message' || event.type === 'agent/inbox/spliced') {
       for (const tracker of this.liveTurns.values()) tracker.onEvent(event);
     }
   }
@@ -1455,6 +1536,17 @@ class FeishuRemoteService extends Service {
         await tracker.abandon(note);
       } catch {
         // Best-effort cleanup on session switch or disconnect.
+      }
+    }
+  }
+
+  async _abandonLocalLiveTurns(note) {
+    for (const tracker of [...this.liveTurns.values()]) {
+      if (tracker.origin !== 'local' || tracker.closed) continue;
+      try {
+        await tracker.abandon(note);
+      } catch {
+        // Best-effort cleanup when local sync is switched off.
       }
     }
   }
@@ -1615,6 +1707,9 @@ class FeishuRemoteService extends Service {
           }
           await this._sendPlainPrompt(message.chatId, argument, 'steer', true);
           return;
+        case 'sync':
+          await this._commandSync(message, argument);
+          return;
         default:
           await this._reply(message, `未知命令：/${command}\n\n${helpText()}`);
           return;
@@ -1733,6 +1828,41 @@ class FeishuRemoteService extends Service {
     await this._reply(message, '✅ 已请求停止当前轮次。');
   }
 
+  async _commandSync(message, argument) {
+    const value = argument.trim().toLowerCase();
+    if (!value) {
+      await this._reply(message, this._syncStatusText());
+      return;
+    }
+    if (!['on', 'off', '开启', '关闭'].includes(value)) {
+      await this._reply(message, '用法：/sync [on|off]');
+      return;
+    }
+    const enabled = value === 'on' || value === '开启';
+    const previous = this.state.syncLocal !== false;
+    this.state.syncLocal = enabled;
+    await this._saveState();
+    if (enabled) {
+      this._refreshWatcher();
+      await this._reply(message, '✅ 已开启本地对话同步。之后在飞书选中的对话中，PC 端发起的轮次、排队消息和最终结论都会同步过来；飞书发起的消息不受影响。');
+      return;
+    }
+    if (previous) await this._abandonLocalLiveTurns('已关闭本地对话同步。');
+    await this._reply(message, '⏹ 已关闭本地对话同步。正在进行的 PC 端轮次会停止镜像，后续 PC 端活动不会推送；飞书发起的消息仍会正常回复。用 /sync on 重新开启。');
+  }
+
+  _syncStatusText() {
+    const on = this.state.syncLocal !== false;
+    return [
+      `本地对话同步：${on ? '已开启' : '已关闭'}`,
+      '',
+      on
+        ? '在飞书选中的对话中，PC 端发起的轮次、排队消息和最终结论也会同步到飞书。'
+        : 'PC 端发起的活动和排队消息不会推送到飞书；飞书发起的消息仍会正常回复。',
+      '用法：/sync on 开启，/sync off 关闭。',
+    ].join('\n');
+  }
+
   async _formatStatusText() {
     const payload = await this._buildStatusPayload();
     const lines = [];
@@ -1742,6 +1872,7 @@ class FeishuRemoteService extends Service {
         ? (payload.bot.connecting ? '连接中' : '离线')
         : '已关闭';
     lines.push(`BFF-RW：${botStatus}`);
+    lines.push(`本地对话同步：${this.state.syncLocal !== false ? '已开启' : '已关闭'}`);
     lines.push(`当前工作区：${payload.workspace?.title ?? '未选择'}`);
     if (payload.currentSession) {
       const session = payload.currentSession;
@@ -2037,10 +2168,19 @@ class FeishuRemoteService extends Service {
   }
 
   async _doSetOptions(patch) {
+    let disabledLocalSync = false;
+    let enabledLocalSync = false;
     if (patch?.promptMode === 'queue' || patch?.promptMode === 'steer') this.state.promptMode = patch.promptMode;
     if (typeof patch?.showTools === 'boolean') this.state.showTools = patch.showTools;
     if (typeof patch?.showReasoning === 'boolean') this.state.showReasoning = patch.showReasoning;
+    if (typeof patch?.syncLocal === 'boolean') {
+      disabledLocalSync = patch.syncLocal === false && this.state.syncLocal !== false;
+      enabledLocalSync = patch.syncLocal === true && this.state.syncLocal === false;
+      this.state.syncLocal = patch.syncLocal;
+    }
     await this._saveState();
+    if (disabledLocalSync) await this._abandonLocalLiveTurns('已关闭本地对话同步。');
+    if (enabledLocalSync) this._refreshWatcher();
   }
 
   // ── Feishu one-click app creation (OAuth device authorization) ────────────

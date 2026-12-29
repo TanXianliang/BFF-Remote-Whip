@@ -149,6 +149,7 @@ export function helpText() {
     '/reasoning — 查看思考强度；/reasoning <编号|档位|default> 设置',
     '/permission — 查看权限预设；/permission <编号|名称> 设置',
     '/stop — 停止当前轮次',
+    '/sync [on|off] — 开启/关闭同步 PC 端发起的本地对话活动（默认开启）',
     '/queue <文字>、/steer <文字> — 指定投递方式',
     '/help — 显示本帮助',
     '',
