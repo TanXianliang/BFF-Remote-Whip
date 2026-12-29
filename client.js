@@ -356,8 +356,7 @@ window.__ModuleLoader__.load({
           return h('div', { className: 'fr-root' },
             h('style', null, STYLE),
             h('div', { className: 'fr-head' },
-              h('h2', { className: 'fr-title' }, '大肥鱼远程鞭打插件'),
-              h('p', { className: 'fr-subtitle' }, 'Big Fat Fish Remote Whip · BFF-RW'),
+              h('h2', { className: 'fr-title' }, '大肥鱼远程鞭打'),
               h('p', { className: 'fr-subtitle' }, '通过飞书私聊查看和控制本地 DSH 会话'),
             ),
             error || loadError
@@ -820,11 +819,10 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'fr-root' },
           h('style', null, STYLE),
           h('div', { className: 'fr-head' },
-            h('h2', { className: 'fr-title' }, '大肥鱼远程鞭打插件'),
-            h('p', { className: 'fr-subtitle' }, 'Big Fat Fish Remote Whip · BFF-RW'),
+            h('h2', { className: 'fr-title' }, '大肥鱼远程鞭打'),
             h('p', { className: 'fr-subtitle' }, '通过飞书私聊实时查看和控制本地 DSH 会话'),
           ),
-          h('div', { className: 'fr-tabs', role: 'tablist', 'aria-label': '大肥鱼远程鞭打插件设置' },
+          h('div', { className: 'fr-tabs', role: 'tablist', 'aria-label': '大肥鱼远程鞭打设置' },
             ...tabs.map(([id, label]) => h('button', {
               key: id,
               type: 'button',

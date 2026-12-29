@@ -2,7 +2,7 @@
   "name": "@local/dsh-feishu-remote",
   "version": "0.1.0",
   "private": true,
-  "description": "大肥鱼远程鞭打插件 (BFF-RW / Big Fat Fish Remote Whip) — Feishu private-chat remote control for local DeepSeek Harness sessions.",
+  "description": "大肥鱼远程鞭打 (BFF-RW / Big Fat Fish Remote Whip) — Feishu private-chat remote control for local DeepSeek Harness sessions.",
   "type": "module",
   "main": "index.js",
   "icon": "./icon.svg",

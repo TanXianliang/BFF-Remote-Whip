@@ -1,4 +1,4 @@
-# 大肥鱼远程鞭打插件
+# 大肥鱼远程鞭打
 
 **Big Fat Fish Remote Whip · BFF-RW**
 
