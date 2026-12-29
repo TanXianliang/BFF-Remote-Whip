@@ -1349,7 +1349,7 @@ class FeishuRemoteService extends Service {
       if (match) {
         await this._tryBind(message, match[1]);
       } else {
-        await this._trySendTo(message.chatId, `机器人尚未绑定控制用户。请在 DSH 的「设置 → BFF-RW」生成绑定码，然后发送 /bind <绑定码>。`);
+        await this._trySendTo(message.chatId, `机器人尚未绑定控制用户。请在 DSH 的「设置 → BFF远程设置」生成绑定码，然后发送 /bind <绑定码>。`);
       }
       return;
     }
@@ -1387,7 +1387,7 @@ class FeishuRemoteService extends Service {
       recent.push(now);
       this.bindFailures.set(message.senderId, recent);
       this.bindFailureTimes.push(now);
-      await this._trySendTo(message.chatId, '绑定码无效或已过期。请在 DSH 的「设置 → BFF-RW」重新生成绑定码。');
+      await this._trySendTo(message.chatId, '绑定码无效或已过期。请在 DSH 的「设置 → BFF远程设置」重新生成绑定码。');
       return;
     }
     this.bindInvitation = null;

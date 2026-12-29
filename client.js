@@ -851,7 +851,7 @@ window.__ModuleLoader__.load({
         name: 'settings.section',
         id: 'feishu-remote',
         order: 40,
-        label: () => 'BFF-RW',
+        label: () => 'BFF远程设置',
       }, Panel));
       ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
         name: 'settings.section.icon',

@@ -10,7 +10,7 @@
 - 向当前对话发送消息（queue / steer），停止当前轮次
 - 实时同步助手输出、工具摘要、思考内容和轮次结果
 - 查询状态，切换当前会话的模型、思考强度和权限预设
-- 设置页「BFF-RW」提供连接配置、控制用户绑定、当前会话和可用的模型/权限选择器
+- 设置页「BFF远程设置」提供连接配置、控制用户绑定、当前会话和可用的模型/权限选择器
 - 只处理绑定用户的私聊；App Secret 存于 DSH 凭据存储，不进入仓库或界面回显
 
 ## 安装
@@ -23,7 +23,7 @@ cd BFF-Remote-Whip
 npm install --omit=dev
 ```
 
-然后在 DSH 的 **插件 → 添加插件 → 从本地目录安装** 选择本目录，或者由 Agent 使用 `plugin_manager` 安装该绝对路径。安装后打开 **设置 → BFF-RW**。
+然后在 DSH 的 **插件 → 添加插件 → 从本地目录安装** 选择本目录，或者由 Agent 使用 `plugin_manager` 安装该绝对路径。安装后打开 **设置 → BFF远程设置**。
 
 ## 飞书应用准备
 
@@ -31,7 +31,7 @@ npm install --omit=dev
 2. 事件订阅选择「使用长连接接收事件」，订阅 `im.message.receive_v1`。
 3. 授予读取私聊消息、以应用身份发送消息的权限（例如 `im:message.p2p_msg:readonly`、`im:message:send_as_bot`，以当前控制台等价权限为准）。
 4. 发布应用版本。
-5. 在 DSH 的 **设置 → BFF-RW** 填入 App ID / App Secret，保存并启用，生成 8 位绑定码，在与机器人的私聊中发送 `/bind <绑定码>`。
+5. 在 DSH 的 **设置 → BFF远程设置** 填入 App ID / App Secret，保存并启用，生成 8 位绑定码，在与机器人的私聊中发送 `/bind <绑定码>`。
 
 详细说明见 [中文文档](docs/DETAIL.zh.md) / [English docs](docs/DETAIL.md)。
 
