@@ -1,0 +1,2143 @@
+/**
+ * Big Fat Fish Remote Whip (BFF-RW) host plugin for DeepSeek Harness Desktop.
+ *
+ * The plugin runs inside the DSH Host process. It is both:
+ *  - a small owner-only Remote surface (`feishuRemote/*`) used by the
+ *    settings panel in client.js; and
+ *  - a Feishu long-connection client that mirrors the selected Session.
+ *
+ * Session input/control uses the same DSH SessionController that the Desktop
+ * and Web clients use. Feishu is therefore another client of the same Agent,
+ * not a second executor and not a separate transcript.
+ */
+
+import { Service } from '@deepseek-ai/cordis';
+import * as lark from '@larksuiteoapi/node-sdk';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { randomInt, randomUUID } from 'node:crypto';
+import {
+  clipLine,
+  decodeStreamRecords,
+  errorMessage,
+  helpText,
+  maskIdentifier,
+  pendingInputLabel,
+  reasoningOfMessage,
+  shortId,
+  tailPreview,
+  textOfMessage,
+  turnEndText,
+} from './format.js';
+
+const FEISHU_REMOTE_METHODS = [
+  'status',
+  'saveCredentials',
+  'testConnection',
+  'setEnabled',
+  'clearCredentials',
+  'beginBinding',
+  'cancelBinding',
+  'unbindOwner',
+  'selectWorkspace',
+  'selectSession',
+  'createSession',
+  'setModel',
+  'setReasoning',
+  'setPermission',
+  'setOptions',
+  'stopSession',
+];
+
+const CREDENTIAL_KEY = 'feishu-remote/credentials';
+const BIND_TTL_MS = 10 * 60 * 1000;
+const LIVE_UPDATE_MS = 1100;
+const LIVE_TEXT_LIMIT = 1700;
+const FINAL_CARD_LIMIT = 2200;
+const RECONNECT_MIN_MS = 5000;
+const RECONNECT_MAX_MS = 60000;
+const RECONNECT_WATCHDOG_MS = 60000;
+const GROUP_DISABLED_MARKER = '@dsh-feishu-remote/no-group';
+
+function defaultState() {
+  return {
+    enabled: false,
+    ownerOpenId: null,
+    ownerChatId: null,
+    currentWorkspaceId: null,
+    currentSessionId: null,
+    promptMode: 'queue',
+    showTools: true,
+    showReasoning: false,
+  };
+}
+
+function resolveDshHome() {
+  const configured = process.env.DSH_HOME?.trim();
+  return configured ? path.resolve(configured) : path.join(os.homedir(), '.dsh');
+}
+
+function localTimeZone() {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof zone === 'string' && zone.length > 0 ? zone : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function cleanState(value) {
+  const next = defaultState();
+  if (!value || typeof value !== 'object') return next;
+  next.enabled = value.enabled === true;
+  next.ownerOpenId = typeof value.ownerOpenId === 'string' && value.ownerOpenId ? value.ownerOpenId : null;
+  next.ownerChatId = typeof value.ownerChatId === 'string' && value.ownerChatId ? value.ownerChatId : null;
+  next.currentWorkspaceId = typeof value.currentWorkspaceId === 'string' && value.currentWorkspaceId ? value.currentWorkspaceId : null;
+  next.currentSessionId = typeof value.currentSessionId === 'string' && value.currentSessionId ? value.currentSessionId : null;
+  next.promptMode = value.promptMode === 'steer' ? 'steer' : 'queue';
+  next.showTools = value.showTools !== false;
+  next.showReasoning = value.showReasoning === true;
+  return next;
+}
+
+function installRemoteMarkers(prototype) {
+  const methods = FEISHU_REMOTE_METHODS.map(method => Object.freeze({
+    method,
+    invocation: Object.freeze({ kind: 'direct' }),
+  }));
+  Object.defineProperty(prototype, '@deepseek-ai/dsh-typert-protocol/remote-methods', {
+    configurable: true,
+    value: Object.freeze({ version: 1, methods: Object.freeze(methods) }),
+  });
+}
+
+function selectionOfProjection(values) {
+  const projected = values?.modelSelection;
+  if (!projected || typeof projected !== 'object') return null;
+  const selection = projected.next ?? projected.lastUsed ?? null;
+  if (!selection || typeof selection.provider !== 'string' || typeof selection.model !== 'string') return null;
+  return {
+    provider: selection.provider,
+    model: selection.model,
+    ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort
+      ? { reasoningEffort: selection.reasoningEffort }
+      : {}),
+  };
+}
+
+function titleOfSummary(row) {
+  const title = row?.projections?.values?.title;
+  if (typeof title === 'string' && title.trim()) return title.trim();
+  if (typeof row?.title === 'string' && row.title.trim()) return row.title.trim();
+  return '';
+}
+
+function isOrdinarySessionRow(row) {
+  const origin = row?.origin;
+  return origin !== 'subagent' && origin !== 'side';
+}
+
+/**
+ * One live turn rendered into a single Feishu text message that is edited in
+ * place. Assistant text is assembled from the live `assistant-stream` frames
+ * and the durable `assistant/message` records, so a committed step replaces
+ * its transient preview without duplicating text.
+ */
+class LiveTurn {
+  constructor(service, { sessionId, turn, title, chatId }) {
+    this.service = service;
+    this.sessionId = sessionId;
+    this.turn = turn;
+    this.title = title;
+    this.chatId = chatId;
+    this.startedAt = Date.now();
+    this.userTexts = [];
+    this.tools = [];
+    this.finalSteps = new Map();
+    this.reasoningByStep = new Map();
+    this.liveAttempts = new Map();
+    this.messageId = null;
+    this.lastSent = '';
+    this.timer = null;
+    this.chain = Promise.resolve();
+    this.ready = Promise.resolve();
+    this.closed = false;
+    this.endReason = null;
+  }
+
+  async start() {
+    if (!this.service._canDeliver()) return;
+    const initial = this._renderLive();
+    this.ready = this.service._sendTextTo(this.chatId, initial).then((result) => {
+      this.messageId = result?.messageId ?? null;
+      this.lastSent = initial;
+    }).catch((error) => {
+      this.service._log('warn', `feishu-remote: could not send live card: ${errorMessage(error)}`);
+    });
+    await this.ready;
+  }
+
+  onStreamFrame(frame) {
+    if (frame.type === 'start') {
+      for (const [attemptId, attempt] of this.liveAttempts) {
+        if (attempt.turn === frame.turn && attempt.step === frame.step) this.liveAttempts.delete(attemptId);
+      }
+      this.liveAttempts.set(frame.attemptId, {
+        turn: frame.turn,
+        step: frame.step,
+        text: '',
+        reasoning: '',
+      });
+      this._schedule();
+      return;
+    }
+    if (frame.type === 'chunk') {
+      let attempt = this.liveAttempts.get(frame.attemptId);
+      if (attempt === undefined) {
+        attempt = { turn: this.turn, step: 0, text: '', reasoning: '' };
+        this.liveAttempts.set(frame.attemptId, attempt);
+      }
+      const chunk = frame.chunk;
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') attempt.text += chunk.text;
+      if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') attempt.reasoning += chunk.text;
+      this._schedule();
+      return;
+    }
+    if (frame.type === 'end') {
+      if (frame.outcome?.kind !== 'committed' || frame.outcome?.eventType !== 'assistant/message') {
+        this.liveAttempts.delete(frame.attemptId);
+        this._schedule();
+      }
+      else this._schedule();
+    }
+  }
+
+  onEvent(event) {
+    const data = event?.data ?? {};
+    switch (event?.type) {
+      case 'user/message': {
+        // Only human user messages are mirrored as "你：…". Agent injections
+        // (skills, goal continuations, schedules, file-change notices) also
+        // travel as user/message with a non-user source kind.
+        if (data?.source?.kind !== 'user') return;
+        const text = textOfMessage(data).trim();
+        if (!text) return;
+        this.userTexts.push(text);
+        if (this.userTexts.length > 2) this.userTexts.shift();
+        this._schedule();
+        return;
+      }
+      case 'assistant/message': {
+        if (typeof data.turn === 'number' && data.turn !== this.turn) return;
+        const step = Number.isFinite(data.step) ? data.step : 0;
+        const text = textOfMessage(data.message).trim();
+        if (text) this.finalSteps.set(step, text);
+        const reasoning = reasoningOfMessage(data.message).trim();
+        if (reasoning) this.reasoningByStep.set(step, reasoning);
+        for (const [attemptId, attempt] of this.liveAttempts) {
+          if (attempt.step === step && attempt.turn === (data.turn ?? this.turn)) this.liveAttempts.delete(attemptId);
+        }
+        this._schedule();
+        return;
+      }
+      case 'assistant/attempt': {
+        if (typeof data.turn === 'number' && data.turn !== this.turn) return;
+        const step = Number.isFinite(data.step) ? data.step : 0;
+        for (const [attemptId, attempt] of this.liveAttempts) {
+          if (attempt.step === step && attempt.turn === (data.turn ?? this.turn)) this.liveAttempts.delete(attemptId);
+        }
+        this._schedule();
+        return;
+      }
+      case 'tool/call': {
+        if (typeof data.turn === 'number' && data.turn !== this.turn) return;
+        this.tools.push({
+          callId: String(data.callId ?? ''),
+          name: String(data.name ?? 'tool'),
+          args: String(data.arguments ?? ''),
+          status: 'running',
+          result: '',
+          error: '',
+        });
+        this._schedule();
+        return;
+      }
+      case 'tool/result': {
+        if (typeof data.turn === 'number' && data.turn !== this.turn) return;
+        const callId = String(data.message?.source?.callId ?? data.callId ?? '');
+        let tool = callId ? this.tools.find(item => item.callId === callId) : undefined;
+        if (tool === undefined) tool = [...this.tools].reverse().find(item => item.status === 'running');
+        if (tool === undefined) return;
+        tool.status = data.error || data.message?.isError ? 'error' : 'done';
+        tool.result = textOfMessage(data.message);
+        if (data.error) tool.error = data.error.reason ?? data.error.message ?? errorMessage(data.error);
+        this._schedule();
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  seedFromSnapshot(records, activeAttempt) {
+    for (const record of records ?? []) {
+      const event = record?.type === 'event' ? record.event : undefined;
+      if (event) this.onEvent(event);
+    }
+    if (activeAttempt?.stream !== undefined) {
+      const decoded = decodeStreamRecords(activeAttempt.stream);
+      this.liveAttempts.set(activeAttempt.attemptId, {
+        turn: activeAttempt.turn ?? this.turn,
+        step: activeAttempt.step ?? 0,
+        text: decoded.text,
+        reasoning: decoded.reasoning,
+      });
+    }
+  }
+
+  _combinedText() {
+    const byStep = new Map();
+    for (const [attemptId, attempt] of this.liveAttempts) {
+      const existing = byStep.get(attempt.step);
+      if (!existing || existing.source === 'final' || attempt.text.length >= existing.text.length) {
+        byStep.set(attempt.step, { step: attempt.step, text: attempt.text.trim(), source: attemptId });
+      }
+    }
+    for (const [step, text] of this.finalSteps) {
+      if (text.trim()) byStep.set(step, { step, text: text.trim(), source: 'final' });
+    }
+    return [...byStep.values()]
+      .sort((left, right) => left.step - right.step)
+      .map(item => item.text)
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  _finalAnswer() {
+    const steps = [...this.finalSteps.entries()]
+      .filter(([, text]) => text.trim())
+      .sort(([left], [right]) => left - right);
+    if (steps.length > 0) return steps[steps.length - 1][1].trim();
+    const live = [...this.liveAttempts.values()]
+      .map(attempt => attempt.text.trim())
+      .filter(Boolean);
+    return live[live.length - 1] ?? '';
+  }
+
+  _currentReasoning() {
+    const live = [...this.liveAttempts.values()]
+      .map(attempt => attempt.reasoning.trim())
+      .filter(Boolean);
+    if (live.length > 0) return live[live.length - 1];
+    const settled = [...this.reasoningByStep.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, text]) => text.trim())
+      .filter(Boolean);
+    return settled[settled.length - 1] ?? '';
+  }
+
+  _toolLines(limit = 5) {
+    const recent = this.tools.slice(-limit);
+    if (recent.length === 0) return [];
+    return recent.map((tool) => {
+      const symbol = tool.status === 'running' ? '…' : tool.status === 'error' ? '✗' : '✓';
+      let line = `${symbol} ${tool.name}`;
+      if (tool.args.trim()) line += ` ${clipLine(tool.args, 80)}`;
+      if (tool.error) line += ` → ${clipLine(tool.error, 120)}`;
+      else if (tool.result.trim()) line += ` → ${clipLine(tool.result, 120)}`;
+      return line;
+    });
+  }
+
+  _header() {
+    const turnLabel = Number.isFinite(this.turn) ? `第 ${this.turn} 轮` : '当前轮次';
+    return `DSH · ${this.title || shortId(this.sessionId)} · ${turnLabel}`;
+  }
+
+  _renderLive() {
+    const lines = [`${this._header()} · 正在运行`];
+    if (this.userTexts.length > 0) {
+      lines.push('', `你：${clipLine(this.userTexts[this.userTexts.length - 1], 180)}`);
+    }
+    const combined = this._combinedText();
+    if (combined) lines.push('', tailPreview(combined, LIVE_TEXT_LIMIT));
+    else lines.push('', '等待模型输出…');
+    if (this.service.state.showTools) {
+      const tools = this._toolLines(3);
+      if (tools.length > 0) lines.push('', '工具：', ...tools);
+    }
+    if (this.service.state.showReasoning) {
+      const reasoning = this._currentReasoning();
+      if (reasoning) lines.push('', '思考：', tailPreview(reasoning, 300));
+    }
+    const text = lines.join('\n');
+    // The first placeholder uses channel.send(), which splits text messages at
+    // 3500 characters. Keep the live card on one message so later edits target
+    // the head that is actually visible to the owner.
+    return text.length <= 3300 ? text : `${text.slice(0, 240)}…\n${text.slice(-3000)}`;
+  }
+
+  _renderFinal() {
+    const ended = turnEndText(this.endReason);
+    const lines = [`${this._header()} · ${ended.title}`];
+    if (this.userTexts.length > 0) {
+      lines.push('', `你：${clipLine(this.userTexts[this.userTexts.length - 1], 180)}`);
+    }
+    const combined = this._combinedText();
+    if (combined) lines.push('', tailPreview(combined, FINAL_CARD_LIMIT));
+    else if (!ended.detail) lines.push('', '（没有文本输出）');
+    if (ended.detail) lines.push('', clipLine(ended.detail, 300));
+    if (this.service.state.showTools) {
+      const tools = this._toolLines(3);
+      if (tools.length > 0) lines.push('', '工具：', ...tools);
+    }
+    const text = lines.join('\n');
+    return text.length <= 3400 ? text : `${text.slice(0, 220)}…\n${text.slice(-3100)}`;
+  }
+
+  _schedule() {
+    if (this.closed || this.timer !== null) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this._enqueueEdit();
+    }, LIVE_UPDATE_MS);
+  }
+
+  _enqueueEdit() {
+    if (this.closed) return;
+    const text = this._renderLive();
+    if (text === this.lastSent) return;
+    this.chain = this.chain.then(async () => {
+      if (this.closed) return;
+      await this.ready;
+      const channel = this.service.channel;
+      if (!this.messageId || !channel) return;
+      if (text === this.lastSent) return;
+      try {
+        await channel.editMessage(this.messageId, text);
+        this.lastSent = text;
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: live card update failed: ${errorMessage(error)}`);
+      }
+    }).catch(() => {});
+  }
+
+  async finish(reason) {
+    if (this.closed) return;
+    this.endReason = reason;
+    this.closed = true;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    await this.ready;
+    await this.chain;
+    const channel = this.service.channel;
+    if (!channel) return;
+    const finalText = this._renderFinal();
+    if (this.messageId) {
+      try {
+        await channel.editMessage(this.messageId, finalText);
+        this.lastSent = finalText;
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: final card edit failed: ${errorMessage(error)}`);
+        try {
+          await this.service._sendTextTo(this.chatId, finalText);
+        } catch (fallbackError) {
+          this.service._log('warn', `feishu-remote: final card fallback failed: ${errorMessage(fallbackError)}`);
+        }
+      }
+    } else {
+      const combined = this._combinedText();
+      const fallback = combined && combined.length > 0
+        ? `${finalText}\n\n${combined}`
+        : finalText;
+      try {
+        await this.service._sendTextTo(this.chatId, fallback);
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: final message failed: ${errorMessage(error)}`);
+      }
+      return;
+    }
+    const combined = this._combinedText();
+    if (combined.length > FINAL_CARD_LIMIT) {
+      try {
+        await this.service._sendTextTo(this.chatId, `完整内容：\n\n${combined}`);
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: long answer fallback failed: ${errorMessage(error)}`);
+      }
+    }
+  }
+
+  async abandon(note) {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    await this.ready;
+    await this.chain;
+    const channel = this.service.channel;
+    if (!channel || !this.messageId) return;
+    try {
+      await channel.editMessage(this.messageId, `${this._header()}\n\n${note}`);
+    } catch {
+      // The bot may already be offline; leaving the last visible state is fine.
+    }
+  }
+}
+
+class FeishuRemoteService extends Service {
+  static inject = ['credentials', 'sessionController', 'workspaceRegistry', 'permissionPresets', 'modelController'];
+
+  constructor(ctx) {
+    super(ctx, 'feishuRemote');
+    this.typertRemote = Object.freeze({
+      service: this,
+      serviceKey: 'feishuRemote',
+      namespace: 'feishuRemote',
+    });
+    this.state = defaultState();
+    this.statePath = path.join(resolveDshHome(), 'state', 'feishu-remote', 'state.json');
+    this.appId = '';
+    this.appSecret = '';
+    this.channel = null;
+    this.botOnline = false;
+    this.botConnecting = false;
+    this.botName = '';
+    this.lastError = null;
+    this.channelPolicyAppliedFor = null;
+    this.reconnectTimer = null;
+    this.reconnectWatchdog = null;
+    this.reconnectAttempt = 0;
+    this.bindInvitation = null;
+    this.bindFailures = new Map();
+    this.bindFailureTimes = [];
+    this.watcherAbort = null;
+    this.watcherGeneration = 0;
+    this.watcherRetryTimer = null;
+    this.liveTurns = new Map();
+    this.messageQueue = Promise.resolve();
+    this.modelCatalogCache = { at: 0, value: null, error: null };
+    this.warned = new Set();
+    this.disposed = false;
+    this._writeQueue = Promise.resolve();
+  }
+
+  async [Service.init]() {
+    installRemoteMarkers(Object.getPrototypeOf(this));
+    this.disposed = false;
+    await this._loadState();
+    await this._loadCredentials();
+    await this._ensureWorkspaceDefault();
+    this.ctx.effect(() => () => this._shutdown(), 'feishu-remote: lifecycle');
+    if (this.state.enabled) {
+      if (this.appId && this.appSecret) void this._connectBot();
+      else this.lastError = '请填写并保存飞书应用的 App ID 与 App Secret。';
+    }
+  }
+
+  _log(level, message) {
+    try {
+      const logger = this.ctx.logger;
+      if (logger && typeof logger[level] === 'function') logger[level](message);
+    } catch {
+      // Logging must never break the bridge.
+    }
+  }
+
+  _warnOnce(key, message) {
+    if (this.warned.has(key)) return;
+    this.warned.add(key);
+    this._log('warn', message);
+  }
+
+  _signal(ms = 15000) {
+    try {
+      return AbortSignal.timeout(ms);
+    } catch {
+      return new AbortController().signal;
+    }
+  }
+
+  _canDeliver() {
+    return this.botOnline && this.channel !== null && Boolean(this.state.ownerChatId || this.state.ownerOpenId);
+  }
+
+  _deliveryTarget() {
+    return this.state.ownerChatId ?? this.state.ownerOpenId ?? null;
+  }
+
+  async _loadState() {
+    try {
+      const raw = await readFile(this.statePath, 'utf8');
+      this.state = cleanState(JSON.parse(raw));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') this._log('warn', `feishu-remote: state file could not be read: ${errorMessage(error)}`);
+      this.state = defaultState();
+    }
+  }
+
+  async _saveState() {
+    const snapshot = JSON.stringify(this.state, null, 2);
+    this._writeQueue = this._writeQueue.then(async () => {
+      await mkdir(path.dirname(this.statePath), { recursive: true });
+      const temp = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(temp, snapshot, 'utf8');
+      await rename(temp, this.statePath);
+    }).catch((error) => {
+      this._log('warn', `feishu-remote: state file could not be saved: ${errorMessage(error)}`);
+    });
+    await this._writeQueue;
+  }
+
+  async _loadCredentials() {
+    try {
+      const record = await this.ctx.credentials.readRecord(CREDENTIAL_KEY);
+      const payload = record?.kind === 'grant' ? record.payload : undefined;
+      if (payload && typeof payload.appId === 'string' && typeof payload.appSecret === 'string'
+        && payload.appId.length > 0 && payload.appSecret.length > 0) {
+        this.appId = payload.appId;
+        this.appSecret = payload.appSecret;
+      }
+    } catch (error) {
+      this._log('warn', `feishu-remote: credentials could not be read: ${errorMessage(error)}`);
+    }
+  }
+
+  async _saveCredentials(appId, appSecret) {
+    await this.ctx.credentials.modifyRecord(CREDENTIAL_KEY, async () => ({
+      kind: 'grant',
+      payload: { appId, appSecret },
+    }));
+    this.appId = appId;
+    this.appSecret = appSecret;
+  }
+
+  async _deleteCredentials() {
+    try {
+      await this.ctx.credentials.deleteRecord(CREDENTIAL_KEY);
+    } catch (error) {
+      this._log('warn', `feishu-remote: credentials could not be removed: ${errorMessage(error)}`);
+    }
+    this.appId = '';
+    this.appSecret = '';
+  }
+
+  _listWorkspaces() {
+    try {
+      return this.ctx.workspaceRegistry.list().map((workspace) => {
+        let directory = '';
+        let resources = [];
+        try {
+          const environment = this.ctx.workspaceRegistry.environments.get(workspace.defaultEnvironmentId);
+          resources = environment?.resources?.map(resource => resource.path) ?? [];
+          directory = this.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId);
+        } catch {
+          // A stale saved directory is shown without blocking the workspace list.
+        }
+        return {
+          id: String(workspace.id),
+          title: workspace.title,
+          directory,
+          resources,
+          sessionIds: workspace.sessionIds.map(String),
+        };
+      });
+    } catch (error) {
+      this._warnOnce('workspaces', `feishu-remote: workspace list failed: ${errorMessage(error)}`);
+      return [];
+    }
+  }
+
+  async _ensureWorkspaceDefault() {
+    const workspaces = this._listWorkspaces();
+    const ids = new Set(workspaces.map(workspace => workspace.id));
+    let changed = false;
+    if (this.state.currentWorkspaceId && !ids.has(this.state.currentWorkspaceId)) {
+      this.state.currentWorkspaceId = null;
+      this.state.currentSessionId = null;
+      changed = true;
+    }
+    if (changed) await this._saveState();
+  }
+
+  async _normalSessions() {
+    try {
+      const result = await this.ctx.sessionController.list({}, this._signal(15000));
+      const archived = new Set((this.ctx.workspaceRegistry.archivedSessionIds ?? []).map(String));
+      const rows = [];
+      for (const item of result?.items ?? []) {
+        if (!isOrdinarySessionRow(item)) continue;
+        const sessionId = String(item.sessionId);
+        if (archived.has(sessionId)) continue;
+        let workspaceId = null;
+        try {
+          workspaceId = this.ctx.workspaceRegistry.resolveBySession(item.sessionId)?.id ?? null;
+        } catch {
+          workspaceId = null;
+        }
+        rows.push({
+          sessionId,
+          title: titleOfSummary(item),
+          workspaceId: workspaceId === null ? null : String(workspaceId),
+          running: item.running === true,
+          blank: item.blank === true,
+          updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+          cwd: typeof item.cwd === 'string' ? item.cwd : '',
+        });
+      }
+      rows.sort((left, right) => right.updatedAt - left.updatedAt);
+      return rows;
+    } catch (error) {
+      this._warnOnce('sessions', `feishu-remote: session list failed: ${errorMessage(error)}`);
+      return [];
+    }
+  }
+
+  _sessionsInWorkspace(rows, workspaceId) {
+    if (!workspaceId) return [];
+    return rows.filter(row => row.workspaceId === workspaceId);
+  }
+
+  async _getCatalog(force = false) {
+    const now = Date.now();
+    if (!force && this.modelCatalogCache.value && now - this.modelCatalogCache.at < 15000) {
+      return this.modelCatalogCache.value;
+    }
+    try {
+      const value = await this.ctx.modelController.catalog();
+      this.modelCatalogCache = { at: now, value, error: null };
+      return value;
+    } catch (error) {
+      const message = errorMessage(error);
+      this.modelCatalogCache = { at: now, value: this.modelCatalogCache.value, error: message };
+      this._warnOnce('catalog', `feishu-remote: model catalog failed: ${message}`);
+      return this.modelCatalogCache.value;
+    }
+  }
+
+  _flattenModels(catalog) {
+    const result = [];
+    for (const group of catalog?.groups ?? []) {
+      for (const model of group.models ?? []) {
+        result.push({
+          provider: group.id,
+          providerName: group.name ?? group.id,
+          providerId: group.id,
+          model: model.id,
+          modelName: model.name ?? model.id,
+          reasoning: model.reasoning ?? null,
+        });
+      }
+    }
+    return result;
+  }
+
+  _modelFor(catalog, provider, modelId) {
+    return this._flattenModels(catalog).find(item => item.provider === provider && item.model === modelId) ?? null;
+  }
+
+  _selectionLabel(selection, catalog) {
+    if (!selection) {
+      return { modelLabel: '未选择', providerLabel: '', effort: null, effortLabel: '—' };
+    }
+    const model = this._modelFor(catalog, selection.provider, selection.model);
+    const providerLabel = model?.providerName ?? selection.provider;
+    const modelLabel = model?.modelName ?? selection.model;
+    const reasoning = model?.reasoning ?? null;
+    const effort = selection.reasoningEffort ?? reasoning?.defaultEffort ?? null;
+    const effortName = effort === null
+      ? null
+      : reasoning?.efforts?.find?.(item => item.id === effort)?.name ?? effort;
+    return {
+      modelLabel: `${providerLabel} / ${modelLabel}`,
+      providerLabel,
+      modelName: modelLabel,
+      effort,
+      effortLabel: effortName ?? '—',
+      explicitEffort: selection.reasoningEffort ?? null,
+    };
+  }
+
+  _permissionCatalog() {
+    try {
+      const catalog = this.ctx.permissionPresets.catalog();
+      return {
+        options: (catalog.options ?? []).map(option => ({ ...option })),
+        defaultPreset: catalog.defaultPreset,
+      };
+    } catch (error) {
+      this._warnOnce('permissions', `feishu-remote: permission catalog failed: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  async _sessionDetails(sessionId, rows, catalog) {
+    if (!sessionId) return null;
+    const row = rows.find(item => item.sessionId === sessionId) ?? null;
+    let state = null;
+    let projections = null;
+    try {
+      state = await this.ctx.sessionController.state({ sessionId }, this._signal(8000));
+    } catch (error) {
+      this._warnOnce(`state:${sessionId}`, `feishu-remote: session state failed: ${errorMessage(error)}`);
+    }
+    try {
+      projections = await this.ctx.sessionController.projections({ sessionId }, this._signal(8000));
+    } catch (error) {
+      this._warnOnce(`projections:${sessionId}`, `feishu-remote: session projections failed: ${errorMessage(error)}`);
+    }
+    if (row === null && state === null && projections === null) return null;
+    const values = projections?.values ?? {};
+    let selection = selectionOfProjection(values);
+    if (selection === null) {
+      try {
+        const current = this.ctx.get('agents')?.get?.(sessionId)?.model?.current?.();
+        if (current && typeof current.provider === 'string' && typeof current.model === 'string') {
+          selection = {
+            provider: current.provider,
+            model: current.model,
+            ...(typeof current.reasoningEffort === 'string' ? { reasoningEffort: current.reasoningEffort } : {}),
+          };
+        }
+      } catch {
+        // The live Agent may not expose model(); projections remain authoritative.
+      }
+    }
+    const effectiveSelection = selection ?? (catalog?.default
+      ? { provider: catalog.default.provider, model: catalog.default.model, ...(catalog.default.reasoningEffort ? { reasoningEffort: catalog.default.reasoningEffort } : {}) }
+      : null);
+    const labels = this._selectionLabel(effectiveSelection, catalog);
+    const title = typeof values.title === 'string' && values.title.trim()
+      ? values.title.trim()
+      : row?.title ?? '';
+    const permission = typeof values.permissions?.currentValue === 'string' ? values.permissions.currentValue : null;
+    return {
+      sessionId,
+      title,
+      running: state?.running ?? row?.running ?? false,
+      active: state?.active ?? false,
+      queueCount: Array.isArray(state?.queue) ? state.queue.length : 0,
+      pendingInput: Array.isArray(state?.pendingInput) ? [...state.pendingInput] : [],
+      blank: row?.blank ?? false,
+      updatedAt: row?.updatedAt ?? 0,
+      cwd: row?.cwd ?? '',
+      workspaceId: row?.workspaceId ?? null,
+      selection: effectiveSelection,
+      modelLabel: labels.modelLabel,
+      effort: labels.effort,
+      effortLabel: labels.effortLabel,
+      explicitEffort: labels.explicitEffort ?? null,
+      permission,
+    };
+  }
+
+  async _buildStatusPayload() {
+    const workspaces = this._listWorkspaces();
+    const catalog = await this._getCatalog();
+    const permissionCatalog = this._permissionCatalog();
+    let rows = await this._normalSessions();
+    let currentWorkspaceId = this.state.currentWorkspaceId;
+    if (currentWorkspaceId && !workspaces.some(workspace => workspace.id === currentWorkspaceId)) {
+      currentWorkspaceId = null;
+    }
+    const currentWorkspace = workspaces.find(workspace => workspace.id === currentWorkspaceId) ?? null;
+    const currentSessionId = this.state.currentSessionId;
+    let currentSession = await this._sessionDetails(currentSessionId, rows, catalog);
+    if (currentSessionId && currentSession === null) {
+      // The saved conversation no longer exists or was archived.
+      currentSession = null;
+    }
+    const sessions = this._sessionsInWorkspace(rows, currentWorkspaceId).slice(0, 50).map(row => ({
+      sessionId: row.sessionId,
+      title: row.title,
+      running: row.running,
+      blank: row.blank,
+      updatedAt: row.updatedAt,
+    }));
+    const invitation = this.bindInvitation && this.bindInvitation.expiresAt > Date.now()
+      ? this.bindInvitation
+      : null;
+    const modelPayload = catalog
+      ? {
+          default: catalog.default,
+          groups: catalog.groups,
+          failures: catalog.failures,
+        }
+      : null;
+    return {
+      ok: true,
+      generatedAt: Date.now(),
+      bot: {
+        enabled: this.state.enabled,
+        configured: Boolean(this.appId && this.appSecret),
+        online: this.botOnline,
+        connecting: this.botConnecting,
+        appId: this.appId,
+        botName: this.botName,
+        ownerBound: Boolean(this.state.ownerOpenId),
+        ownerOpenIdMasked: maskIdentifier(this.state.ownerOpenId),
+        bindCode: invitation?.code ?? null,
+        bindExpiresAt: invitation?.expiresAt ?? null,
+        lastError: this.lastError,
+      },
+      options: {
+        promptMode: this.state.promptMode,
+        showTools: this.state.showTools,
+        showReasoning: this.state.showReasoning,
+      },
+      workspaces: workspaces.map(workspace => ({
+        id: workspace.id,
+        title: workspace.title,
+        directory: workspace.directory,
+      })),
+      workspace: currentWorkspace
+        ? { id: currentWorkspace.id, title: currentWorkspace.title, directory: currentWorkspace.directory }
+        : null,
+      sessions,
+      currentSession,
+      models: modelPayload,
+      permissionCatalog,
+    };
+  }
+
+  _createChannel() {
+    return lark.createLarkChannel({
+      appId: this.appId,
+      appSecret: this.appSecret,
+      transport: 'websocket',
+      loggerLevel: lark.LoggerLevel?.error,
+      policy: {
+        dmMode: 'open',
+        groupAllowlist: [GROUP_DISABLED_MARKER],
+        requireMention: true,
+      },
+      outbound: {
+        textChunkLimit: 3500,
+        ssrfGuard: true,
+      },
+      safety: {
+        dedup: { ttl: 24 * 60 * 60 * 1000, maxEntries: 2000 },
+      },
+    });
+  }
+
+  _applyChannelPolicy(channel = this.channel) {
+    if (!channel) return;
+    if (this.state.ownerOpenId) {
+      channel.updatePolicy({
+        dmMode: 'allowlist',
+        dmAllowlist: [this.state.ownerOpenId],
+        groupAllowlist: [GROUP_DISABLED_MARKER],
+      });
+    } else {
+      channel.updatePolicy({
+        dmMode: 'open',
+        dmAllowlist: [],
+        groupAllowlist: [GROUP_DISABLED_MARKER],
+      });
+    }
+  }
+
+  async _connectBot() {
+    if (this.disposed) return;
+    if (this.channel !== null || this.botConnecting) return;
+    if (!this.state.enabled) return;
+    if (!this.appId || !this.appSecret) {
+      this.lastError = '请先保存飞书 App ID 与 App Secret。';
+      return;
+    }
+    this._clearReconnectTimer();
+    this._clearReconnectWatchdog();
+    this.botConnecting = true;
+    this.lastError = null;
+    const channel = this._createChannel();
+    this.channel = channel;
+    this.channelPolicyAppliedFor = this.state.ownerOpenId ?? null;
+    this._applyChannelPolicy(channel);
+    channel.on('message', (message) => {
+      void this._enqueueIncoming(message);
+    });
+    channel.on('reject', () => {});
+    channel.on('error', (error) => {
+      if (this.channel !== channel) return;
+      this._log('warn', `feishu-remote: Feishu channel error: ${errorMessage(error)}`);
+      if (!this.botOnline) this.lastError = errorMessage(error);
+    });
+    channel.on('reconnecting', () => {
+      if (this.channel !== channel) return;
+      this.botOnline = false;
+      this.lastError = '飞书连接暂时中断，正在重连…';
+      this._stopWatcher();
+      void this._abandonAllLiveTurns('飞书连接暂时中断，正在重连。');
+      this._startReconnectWatchdog(channel);
+    });
+    channel.on('reconnected', () => {
+      if (this.channel !== channel) return;
+      this._clearReconnectWatchdog();
+      this.botOnline = true;
+      this.botConnecting = false;
+      this.lastError = null;
+      this.reconnectAttempt = 0;
+      this._applyChannelPolicy(channel);
+      this._refreshWatcher();
+    });
+    try {
+      await channel.connect();
+      if (this.channel !== channel || this.disposed || !this.state.enabled) {
+        await this._disposeChannel(channel);
+        return;
+      }
+      this.botOnline = true;
+      this.botConnecting = false;
+      this._clearReconnectWatchdog();
+      this.botName = channel.botIdentity?.name ?? this.botName;
+      this.lastError = null;
+      this.reconnectAttempt = 0;
+      if (this.state.ownerOpenId) this._applyChannelPolicy(channel);
+      this._refreshWatcher();
+      this._log('info', `feishu-remote: connected to Feishu as ${this.botName || this.appId}`);
+    } catch (error) {
+      if (this.channel === channel) this.channel = null;
+      this._clearReconnectWatchdog();
+      this.botOnline = false;
+      this.botConnecting = false;
+      this.lastError = errorMessage(error);
+      this._log('warn', `feishu-remote: Feishu connection failed: ${this.lastError}`);
+      await this._disposeChannel(channel);
+      this._refreshWatcher();
+      this._scheduleReconnect();
+    } finally {
+      if (this.channel !== channel) this.botConnecting = false;
+    }
+  }
+
+  async _disposeChannel(channel) {
+    if (!channel) return;
+    try {
+      channel.rawWsClient?.close?.({});
+    } catch {
+      // The SDK may already have closed its socket.
+    }
+    try {
+      await channel.disconnect();
+    } catch {
+      // Best effort cleanup.
+    }
+  }
+
+  async _stopBot() {
+    this._clearReconnectTimer();
+    this._clearReconnectWatchdog();
+    this.botConnecting = false;
+    const channel = this.channel;
+    this.botOnline = false;
+    this._stopWatcher();
+    await this._abandonAllLiveTurns('机器人已关闭。');
+    this.channel = null;
+    if (channel) await this._disposeChannel(channel);
+  }
+
+  _clearReconnectTimer() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  _clearReconnectWatchdog() {
+    if (this.reconnectWatchdog !== null) {
+      clearTimeout(this.reconnectWatchdog);
+      this.reconnectWatchdog = null;
+    }
+  }
+
+  _startReconnectWatchdog(channel) {
+    this._clearReconnectWatchdog();
+    this.reconnectWatchdog = setTimeout(() => {
+      this.reconnectWatchdog = null;
+      if (this.channel !== channel || this.botOnline || !this.state.enabled || this.disposed) return;
+      this._log('warn', 'feishu-remote: Feishu reconnect took too long; rebuilding the connection.');
+      this._forceReconnect(channel);
+    }, RECONNECT_WATCHDOG_MS);
+  }
+
+  _forceReconnect(channel) {
+    this._clearReconnectWatchdog();
+    if (this.channel !== channel) {
+      void this._disposeChannel(channel);
+      return;
+    }
+    this.channel = null;
+    this.botOnline = false;
+    this.botConnecting = false;
+    this._stopWatcher();
+    void this._abandonAllLiveTurns('飞书连接中断，正在重新连接。');
+    void (async () => {
+      await this._disposeChannel(channel);
+      if (this.disposed || !this.state.enabled || this.channel !== null) return;
+      this.reconnectAttempt = 0;
+      void this._connectBot();
+    })();
+  }
+
+  _scheduleReconnect() {
+    if (this.disposed || !this.state.enabled || !this.appId || !this.appSecret) return;
+    if (this.reconnectTimer !== null) return;
+    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * (2 ** Math.min(this.reconnectAttempt, 4)));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this._connectBot();
+    }, delay);
+  }
+
+  async _shutdown() {
+    this.disposed = true;
+    this._clearReconnectTimer();
+    this._clearReconnectWatchdog();
+    if (this.watcherRetryTimer !== null) {
+      clearTimeout(this.watcherRetryTimer);
+      this.watcherRetryTimer = null;
+    }
+    this._stopWatcher();
+    await this._abandonAllLiveTurns('插件已卸载。');
+    const channel = this.channel;
+    this.channel = null;
+    this.botOnline = false;
+    if (channel) await this._disposeChannel(channel);
+  }
+
+  _refreshWatcher() {
+    if (this.disposed) return;
+    const shouldWatch = Boolean(
+      this.state.enabled
+      && this.state.currentSessionId
+      && this.channel !== null
+      && this.state.ownerOpenId
+      && this._canDeliver(),
+    );
+    if (!shouldWatch) {
+      this._stopWatcher();
+      return;
+    }
+    if (this.watcherAbort !== null) return;
+    this._startWatcher();
+  }
+
+  _stopWatcher() {
+    if (this.watcherRetryTimer !== null) {
+      clearTimeout(this.watcherRetryTimer);
+      this.watcherRetryTimer = null;
+    }
+    if (this.watcherAbort !== null) {
+      this.watcherAbort.abort();
+      this.watcherAbort = null;
+    }
+    this.watcherGeneration += 1;
+  }
+
+  _startWatcher() {
+    const sessionId = this.state.currentSessionId;
+    if (!sessionId) return;
+    if (this.watcherRetryTimer !== null) {
+      clearTimeout(this.watcherRetryTimer);
+      this.watcherRetryTimer = null;
+    }
+    if (this.watcherAbort !== null) this.watcherAbort.abort();
+    const generation = ++this.watcherGeneration;
+    const abort = new AbortController();
+    this.watcherAbort = abort;
+    void this._runWatcher(sessionId, generation, abort.signal);
+  }
+
+  async _runWatcher(sessionId, generation, signal) {
+    let retry = true;
+    try {
+      const stream = this.ctx.sessionController.follow({
+        address: { kind: 'session', sessionId },
+        assistantStream: true,
+        maxMessages: 500,
+        turnWindow: { minMessages: 50, minTurns: 2 },
+      }, signal);
+      for await (const frame of stream) {
+        if (signal.aborted || generation !== this.watcherGeneration) break;
+        if (frame.type === 'snapshot') {
+          await this._onFollowSnapshot(sessionId, frame, generation, signal);
+        } else if (frame.type === 'event') {
+          await this._onSessionEvent(sessionId, frame.event, generation);
+        } else if (frame.type === 'assistant-stream') {
+          this._onAssistantStream(frame.frame, generation);
+        }
+      }
+    } catch (error) {
+      if (signal.aborted || generation !== this.watcherGeneration) return;
+      const message = errorMessage(error);
+      if (String(error?.code ?? '').includes('not-found')) {
+        this._warnOnce(`follow:${sessionId}`, `feishu-remote: current session is no longer available: ${message}`);
+        retry = false;
+      } else {
+        this._warnOnce(`follow:${sessionId}:${message}`, `feishu-remote: session follower stopped: ${message}`);
+      }
+    } finally {
+      if (generation === this.watcherGeneration) {
+        this.watcherAbort = null;
+        if (!signal.aborted && retry) this._scheduleWatcherRetry();
+      }
+    }
+  }
+
+  _scheduleWatcherRetry() {
+    if (this.disposed || this.watcherRetryTimer !== null) return;
+    this.watcherRetryTimer = setTimeout(() => {
+      this.watcherRetryTimer = null;
+      this.watcherAbort = null;
+      this._refreshWatcher();
+    }, 3000);
+  }
+
+  async _titleForCard(sessionId) {
+    try {
+      const projections = await this.ctx.sessionController.projections({ sessionId }, this._signal(5000));
+      const title = projections?.values?.title;
+      if (typeof title === 'string' && title.trim()) return title.trim();
+    } catch {
+      // Fall back to the short id in the card header.
+    }
+    return '';
+  }
+
+  async _onFollowSnapshot(sessionId, frame, generation, signal) {
+    if (generation !== this.watcherGeneration || signal.aborted) return;
+    if (this.liveTurns.size > 0) {
+      await this._abandonAllLiveTurns('已重新连接会话，等待下一轮运行。');
+    }
+    let state = null;
+    try {
+      state = await this.ctx.sessionController.state({ sessionId }, this._signal(5000));
+    } catch {
+      state = null;
+    }
+    const records = Array.isArray(frame.records) ? frame.records : [];
+    let openTurn = null;
+    let openStart = -1;
+    for (let index = 0; index < records.length; index += 1) {
+      const event = records[index]?.type === 'event' ? records[index].event : undefined;
+      if (!event) continue;
+      if (event.type === 'turn/start') {
+        openTurn = event.data?.turn ?? 0;
+        openStart = index;
+      } else if (event.type === 'turn/end' && openTurn !== null && event.data?.turn === openTurn) {
+        openTurn = null;
+        openStart = -1;
+      }
+    }
+    const activeAttempt = frame.assistantStream?.activeAttempt;
+    const running = state?.running === true || activeAttempt !== undefined;
+    if (!running || !this._canDeliver()) return;
+    let observedMaxTurn = null;
+    for (const record of records) {
+      const event = record?.type === 'event' ? record.event : undefined;
+      const value = typeof event?.data?.turn === 'number' ? event.data.turn : null;
+      if (value !== null && (observedMaxTurn === null || value > observedMaxTurn)) observedMaxTurn = value;
+    }
+    let turn = openTurn;
+    if (turn === null) {
+      turn = activeAttempt?.turn ?? observedMaxTurn ?? null;
+    }
+    if (turn === null) turn = 0;
+    const tracker = new LiveTurn(this, {
+      sessionId,
+      turn,
+      title: await this._titleForCard(sessionId),
+      chatId: this._deliveryTarget(),
+    });
+    this.liveTurns.set(String(turn), tracker);
+    if (openStart >= 0) {
+      tracker.seedFromSnapshot(records.slice(openStart + 1), activeAttempt);
+    } else {
+      const sameTurn = records.filter((record) => {
+        const event = record?.type === 'event' ? record.event : undefined;
+        return typeof event?.data?.turn === 'number' && event.data.turn === turn;
+      });
+      tracker.seedFromSnapshot(sameTurn, activeAttempt);
+    }
+    await tracker.start();
+  }
+
+  async _onSessionEvent(sessionId, event, generation) {
+    if (generation !== this.watcherGeneration || !event) return;
+    if (event.type === 'turn/start') {
+      const turn = event.data?.turn ?? 0;
+      if (this.liveTurns.has(String(turn))) return;
+      if (!this._canDeliver()) return;
+      const tracker = new LiveTurn(this, {
+        sessionId,
+        turn,
+        title: await this._titleForCard(sessionId),
+        chatId: this._deliveryTarget(),
+      });
+      this.liveTurns.set(String(turn), tracker);
+      await tracker.start();
+      return;
+    }
+    if (event.type === 'turn/end') {
+      const turn = event.data?.turn;
+      const tracker = this.liveTurns.get(String(turn));
+      if (tracker) {
+        this.liveTurns.delete(String(turn));
+        await tracker.finish(event.data?.reason);
+      }
+    }
+    const turn = typeof event.data?.turn === 'number' ? event.data.turn : null;
+    if (turn !== null) {
+      for (const tracker of this.liveTurns.values()) {
+        if (tracker.turn === turn) tracker.onEvent(event);
+      }
+    } else if (event.type === 'user/message') {
+      for (const tracker of this.liveTurns.values()) tracker.onEvent(event);
+    }
+  }
+
+  _onAssistantStream(frame, generation) {
+    if (generation !== this.watcherGeneration || !frame) return;
+    if (frame.type === 'start') {
+      const tracker = this.liveTurns.get(String(frame.turn));
+      if (tracker) tracker.onStreamFrame(frame);
+      return;
+    }
+    for (const tracker of this.liveTurns.values()) {
+      if (tracker.liveAttempts.has(frame.attemptId)) {
+        tracker.onStreamFrame(frame);
+        return;
+      }
+    }
+    // A chunk can arrive before the turn/start handler finished creating the tracker.
+    if (frame.type === 'chunk' && this.liveTurns.size === 0 && this._canDeliver()) {
+      return;
+    }
+  }
+
+  async _abandonAllLiveTurns(note) {
+    const trackers = [...this.liveTurns.values()];
+    this.liveTurns.clear();
+    for (const tracker of trackers) {
+      try {
+        await tracker.abandon(note);
+      } catch {
+        // Best-effort cleanup on session switch or disconnect.
+      }
+    }
+  }
+
+  async _enqueueIncoming(message) {
+    this.messageQueue = this.messageQueue.then(() => this._processMessage(message)).catch((error) => {
+      this._log('warn', `feishu-remote: message processing failed: ${errorMessage(error)}`);
+    });
+    await this.messageQueue;
+  }
+
+  async _processMessage(message) {
+    if (!message || message.chatType !== 'p2p' || message.rawContentType !== 'text') return;
+    const text = String(message.content ?? '').trim();
+    if (!text) return;
+    if (!this.state.ownerOpenId) {
+      const match = /^\/bind\s+(\d{8})$/i.exec(text);
+      if (match) {
+        await this._tryBind(message, match[1]);
+      } else {
+        await this._trySendTo(message.chatId, `机器人尚未绑定控制用户。请在 DSH 的「设置 → BFF-RW」生成绑定码，然后发送 /bind <绑定码>。`);
+      }
+      return;
+    }
+    if (message.senderId !== this.state.ownerOpenId) return;
+    if (!message.messageId) return;
+    if (this.state.ownerChatId !== message.chatId) {
+      this.state.ownerChatId = message.chatId;
+      await this._saveState();
+    }
+    if (text.startsWith('/')) {
+      await this._handleCommand(message, text);
+    } else {
+      await this._sendPlainPrompt(message.chatId, text, this.state.promptMode);
+    }
+  }
+
+  async _tryBind(message, code) {
+    const invitation = this.bindInvitation;
+    const now = Date.now();
+    const recent = (this.bindFailures.get(message.senderId) ?? []).filter(time => now - time < 5 * 60 * 1000);
+    if (recent.length >= 5) {
+      this.bindFailures.set(message.senderId, recent);
+      return;
+    }
+    this.bindFailureTimes = this.bindFailureTimes.filter(time => now - time < 5 * 60 * 1000);
+    if (this.bindFailureTimes.length >= 20) return;
+    if (this.bindFailures.size > 100) {
+      for (const [sender, times] of this.bindFailures) {
+        const fresh = times.filter(time => now - time < 5 * 60 * 1000);
+        if (fresh.length > 0) this.bindFailures.set(sender, fresh);
+        else this.bindFailures.delete(sender);
+      }
+    }
+    if (!invitation || invitation.expiresAt <= now || invitation.code !== code) {
+      recent.push(now);
+      this.bindFailures.set(message.senderId, recent);
+      this.bindFailureTimes.push(now);
+      await this._trySendTo(message.chatId, '绑定码无效或已过期。请在 DSH 的「设置 → BFF-RW」重新生成绑定码。');
+      return;
+    }
+    this.bindInvitation = null;
+    this.state.ownerOpenId = message.senderId;
+    this.state.ownerChatId = message.chatId;
+    await this._saveState();
+    this._applyChannelPolicy();
+    this._refreshWatcher();
+    await this._trySendTo(message.chatId, [
+      '✅ 已绑定为控制用户。',
+      '',
+      '发送 /help 查看命令；直接发送普通文字会发给当前选中的 DSH 对话。',
+    ].join('\n'));
+  }
+
+  async _sendTextTo(target, text) {
+    if (!this.channel) throw new Error('飞书机器人未连接');
+    if (!target) throw new Error('尚未绑定控制用户');
+    return this.channel.send(target, { text }, undefined);
+  }
+
+  async _trySendTo(target, text) {
+    try {
+      return await this._sendTextTo(target, text);
+    } catch (error) {
+      this._log('warn', `feishu-remote: send failed: ${errorMessage(error)}`);
+      return undefined;
+    }
+  }
+
+  async _reply(message, text) {
+    return this._trySendTo(message.chatId, text);
+  }
+
+  async _handleCommand(message, text) {
+    const match = /^\/([A-Za-z]+)(?:\s+([\s\S]*))?$/.exec(text);
+    if (!match) {
+      await this._reply(message, helpText());
+      return;
+    }
+    const command = match[1].toLowerCase();
+    const argument = (match[2] ?? '').trim();
+    try {
+      switch (command) {
+        case 'help':
+        case '帮助':
+          await this._reply(message, helpText());
+          return;
+        case 'status':
+          await this._reply(message, await this._formatStatusText());
+          return;
+        case 'ws':
+        case 'workspace':
+          await this._commandWorkspace(message, argument);
+          return;
+        case 'sessions':
+        case 'ls':
+          await this._reply(message, this._formatSessionList(await this._normalSessions(), argument.toLowerCase() === 'all'));
+          return;
+        case 'use':
+          await this._commandUse(message, argument);
+          return;
+        case 'new':
+          await this._commandNew(message);
+          return;
+        case 'stop':
+        case 'cancel':
+          await this._commandStop(message);
+          return;
+        case 'model':
+          await this._commandModel(message, argument);
+          return;
+        case 'reasoning':
+        case 'think':
+          await this._commandReasoning(message, argument);
+          return;
+        case 'permission':
+        case 'perm':
+          await this._commandPermission(message, argument);
+          return;
+        case 'queue':
+          if (!argument) {
+            await this._reply(message, '用法：/queue <文字>');
+            return;
+          }
+          await this._sendPlainPrompt(message.chatId, argument, 'queue', true);
+          return;
+        case 'steer':
+          if (!argument) {
+            await this._reply(message, '用法：/steer <文字>');
+            return;
+          }
+          await this._sendPlainPrompt(message.chatId, argument, 'steer', true);
+          return;
+        default:
+          await this._reply(message, `未知命令：/${command}\n\n${helpText()}`);
+          return;
+      }
+    } catch (error) {
+      await this._reply(message, `❌ ${errorMessage(error)}`);
+    }
+  }
+
+  _parseWorkspaceChoice(argument, workspaces) {
+    if (/^\d+$/.test(argument)) return workspaces[Number(argument) - 1] ?? null;
+    const lower = argument.toLowerCase();
+    return workspaces.find(workspace => workspace.id === argument)
+      ?? workspaces.find(workspace => workspace.title.toLowerCase() === lower)
+      ?? workspaces.find(workspace => workspace.title.toLowerCase().includes(lower))
+      ?? workspaces.find(workspace => workspace.id.startsWith(argument))
+      ?? null;
+  }
+
+  _parseSessionChoice(argument, sessions) {
+    if (/^\d+$/.test(argument)) return sessions[Number(argument) - 1] ?? null;
+    const lower = argument.toLowerCase();
+    return sessions.find(row => row.sessionId === argument)
+      ?? sessions.find(row => row.sessionId.startsWith(argument))
+      ?? sessions.find(row => (row.title ?? '').toLowerCase().includes(lower))
+      ?? null;
+  }
+
+  _formatWorkspaceList(workspaces) {
+    if (workspaces.length === 0) return '当前没有可用工作区。请先在 DSH 桌面端添加工作区。';
+    const lines = ['工作区：'];
+    for (let index = 0; index < workspaces.length; index += 1) {
+      const workspace = workspaces[index];
+      const current = workspace.id === this.state.currentWorkspaceId ? '（当前）' : '';
+      const directory = workspace.directory ? ` — ${workspace.directory}` : '';
+      lines.push(`${index + 1}. ${workspace.title}${directory}${current}`);
+    }
+    lines.push('', '/ws <编号或名称> 切换工作区。切换后会自动选中该工作区最近的对话。');
+    return lines.join('\n');
+  }
+
+  _formatSessionList(rows, all = false) {
+    const workspaceId = this.state.currentWorkspaceId;
+    const filtered = all ? rows : rows.filter(row => row.workspaceId === workspaceId);
+    if (filtered.length === 0) {
+      return all ? '当前没有可用对话。' : '当前工作区没有普通对话。发送 /new 新建一个。';
+    }
+    const lines = [];
+    if (!all) {
+      const workspace = this._listWorkspaces().find(item => item.id === workspaceId);
+      lines.push(`工作区：${workspace?.title ?? '未选择'}`);
+    } else {
+      lines.push('全部工作区中的对话：');
+    }
+    const limited = filtered.slice(0, 20);
+    for (let index = 0; index < limited.length; index += 1) {
+      const row = limited[index];
+      const title = row.title ? clipLine(row.title, 42) : '未命名对话';
+      const status = row.running ? '● 运行中' : '○ 空闲';
+      const current = row.sessionId === this.state.currentSessionId ? '（当前）' : '';
+      lines.push(`${index + 1}. ${status} ${title} · ${shortId(row.sessionId)}${current}`);
+    }
+    if (filtered.length > limited.length) lines.push(`… 还有 ${filtered.length - limited.length} 个对话，可继续用 /use 指定 ID 前缀。`);
+    lines.push('', all
+      ? '跨工作区列表请用 /use <ID 前缀> 选择；编号只对当前工作区有效。'
+      : '/use <编号或 ID 前缀> 选择对话；/new 新建对话。');
+    return lines.join('\n');
+  }
+
+  async _commandWorkspace(message, argument) {
+    const workspaces = this._listWorkspaces();
+    if (!argument) {
+      await this._reply(message, this._formatWorkspaceList(workspaces));
+      return;
+    }
+    const choice = this._parseWorkspaceChoice(argument, workspaces);
+    if (!choice) {
+      await this._reply(message, `找不到工作区：${argument}\n\n${this._formatWorkspaceList(workspaces)}`);
+      return;
+    }
+    await this._doSelectWorkspace(choice.id);
+    const current = this.state.currentSessionId
+      ? await this._sessionDetails(this.state.currentSessionId, await this._normalSessions(), await this._getCatalog())
+      : null;
+    await this._reply(message, [
+      `✅ 当前工作区：${choice.title}`,
+      current ? `当前对话：${current.title || shortId(current.sessionId)}` : '当前对话：未选择（发送 /sessions 或 /new）',
+    ].join('\n'));
+  }
+
+  async _commandUse(message, argument) {
+    if (!argument) {
+      await this._reply(message, '用法：/use <编号或 ID 前缀>。先发送 /sessions 查看列表。');
+      return;
+    }
+    const rows = await this._normalSessions();
+    const sessions = rows.filter(row => row.workspaceId === this.state.currentWorkspaceId);
+    const choice = /^\d+$/.test(argument)
+      ? this._parseSessionChoice(argument, sessions)
+      : this._parseSessionChoice(argument, rows);
+    if (!choice) {
+      await this._reply(message, `找不到对话：${argument}\n\n${this._formatSessionList(rows)}`);
+      return;
+    }
+    await this._doSelectSession(choice.sessionId);
+    await this._reply(message, `✅ 当前对话：${choice.title || '未命名对话'} · ${shortId(choice.sessionId)}\n\n现在直接发消息即可，也可以发送 /status 查看状态。`);
+  }
+
+  async _commandNew(message) {
+    const created = await this._doCreateSession();
+    await this._reply(message, `✅ 已在当前工作区新建并选中对话 · ${shortId(created.sessionId)}\n\n现在直接发消息即可开始。`);
+  }
+
+  async _commandStop(message) {
+    await this._doStop();
+    await this._reply(message, '✅ 已请求停止当前轮次。');
+  }
+
+  async _formatStatusText() {
+    const payload = await this._buildStatusPayload();
+    const lines = [];
+    const botStatus = payload.bot.online
+      ? `在线${payload.bot.botName ? `（${payload.bot.botName}）` : ''}`
+      : payload.bot.enabled
+        ? (payload.bot.connecting ? '连接中' : '离线')
+        : '已关闭';
+    lines.push(`BFF-RW：${botStatus}`);
+    lines.push(`当前工作区：${payload.workspace?.title ?? '未选择'}`);
+    if (payload.currentSession) {
+      const session = payload.currentSession;
+      lines.push(`当前对话：${session.title || '未命名对话'} · ${shortId(session.sessionId)}`);
+      lines.push(`运行状态：${session.running ? '运行中' : '空闲'}`);
+      if (session.queueCount > 0) lines.push(`排队消息：${session.queueCount}`);
+      const pending = pendingInputLabel(session.pendingInput);
+      if (pending) lines.push(`等待输入：${pending}`);
+      lines.push(`模型：${session.modelLabel}`);
+      lines.push(`思考强度：${session.effortLabel}${session.explicitEffort ? '' : '（默认）'}`);
+      lines.push(`权限：${session.permission ?? '未知'}`);
+    } else {
+      lines.push('当前对话：未选择（发送 /sessions 查看列表，或 /new 新建对话）');
+      if (payload.models?.default) {
+        const labels = this._selectionLabel(payload.models.default, payload.models);
+        lines.push(`新会话默认模型：${labels.modelLabel}`);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  async _commandModel(message, argument) {
+    const catalog = await this._getCatalog(true);
+    const models = this._flattenModels(catalog);
+    if (!catalog || models.length === 0) {
+      await this._reply(message, '当前没有可用模型。请先在 DSH 设置里配置模型提供方。');
+      return;
+    }
+    const details = await this._normalSessions();
+    const current = await this._sessionDetails(this.state.currentSessionId, details, catalog);
+    if (!argument) {
+      const lines = ['可用模型：'];
+      for (let index = 0; index < models.length; index += 1) {
+        const model = models[index];
+        const currentMark = current?.selection?.provider === model.provider && current?.selection?.model === model.model ? '（当前）' : '';
+        const effort = model.reasoning?.defaultEffort
+          ? `，默认思考强度 ${model.reasoning.efforts?.find?.(item => item.id === model.reasoning.defaultEffort)?.name ?? model.reasoning.defaultEffort}`
+          : '';
+        lines.push(`${index + 1}. ${model.providerName} / ${model.modelName}${effort}${currentMark}`);
+      }
+      lines.push('', '/model <编号> 切换；也可用 /model <provider> <model>。');
+      await this._reply(message, lines.join('\n'));
+      return;
+    }
+    let choice = null;
+    if (/^\d+$/.test(argument)) {
+      choice = models[Number(argument) - 1] ?? null;
+    } else {
+      const tokens = argument.split(/\s+/);
+      if (tokens.length >= 2) {
+        const provider = tokens[0];
+        const modelId = tokens.slice(1).join(' ');
+        choice = models.find(item => item.provider === provider && (item.model === modelId || item.modelName === modelId)) ?? null;
+      } else if (argument.includes('/')) {
+        const slash = argument.indexOf('/');
+        const provider = argument.slice(0, slash);
+        const modelId = argument.slice(slash + 1);
+        choice = models.find(item => item.provider === provider && (item.model === modelId || item.modelName === modelId)) ?? null;
+      } else {
+        const found = models.filter(item => item.model === argument || item.modelName === argument);
+        if (found.length === 1) choice = found[0];
+      }
+    }
+    if (!choice) {
+      await this._reply(message, `找不到模型：${argument}\n\n发送 /model 查看编号列表。`);
+      return;
+    }
+    await this._doSetModel(choice.provider, choice.model, choice.reasoning ?? null);
+    const updatedCatalog = await this._getCatalog(true);
+    const updated = await this._sessionDetails(this.state.currentSessionId, await this._normalSessions(), updatedCatalog);
+    await this._reply(message, `✅ 当前会话模型：${updated?.modelLabel ?? `${choice.providerName} / ${choice.modelName}`}`);
+  }
+
+  async _commandReasoning(message, argument) {
+    if (!this.state.currentSessionId) {
+      await this._reply(message, '当前没有选中对话。先用 /use 选择对话，或 /new 新建。');
+      return;
+    }
+    const catalog = await this._getCatalog(true);
+    const current = await this._sessionDetails(this.state.currentSessionId, await this._normalSessions(), catalog);
+    const selection = current?.selection;
+    if (!selection) {
+      await this._reply(message, '当前对话还没有可用模型选择，请先用 /model 选择模型。');
+      return;
+    }
+    const model = this._modelFor(catalog, selection.provider, selection.model);
+    const reasoning = model?.reasoning ?? null;
+    if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) {
+      await this._reply(message, '当前模型没有可配置的思考强度。');
+      return;
+    }
+    if (!argument) {
+      const effective = selection.reasoningEffort ?? reasoning.defaultEffort ?? null;
+      const lines = ['当前模型支持的思考强度：'];
+      for (let index = 0; index < reasoning.efforts.length; index += 1) {
+        const effort = reasoning.efforts[index];
+        const mark = effort.id === effective ? '（当前）' : '';
+        lines.push(`${index + 1}. ${effort.name ?? effort.id} · ${effort.id}${mark}`);
+      }
+      lines.push('', '用 /reasoning <编号|档位> 设置；/reasoning default 恢复模型默认档位。');
+      await this._reply(message, lines.join('\n'));
+      return;
+    }
+    let effortId;
+    if (argument === 'default' || argument === 'auto') {
+      effortId = undefined;
+    } else if (/^\d+$/.test(argument)) {
+      effortId = reasoning.efforts[Number(argument) - 1]?.id;
+    } else {
+      effortId = reasoning.efforts.find(effort => effort.id === argument)?.id
+        ?? reasoning.efforts.find(effort => (effort.name ?? '').toLowerCase() === argument.toLowerCase())?.id;
+    }
+    if (argument !== 'default' && argument !== 'auto' && !effortId) {
+      await this._reply(message, `该模型不支持思考强度：${argument}\n\n${(await this._formatReasoningOptions(selection, catalog))}`);
+      return;
+    }
+    await this._doSetReasoning(selection.provider, selection.model, effortId);
+    const updated = await this._sessionDetails(this.state.currentSessionId, await this._normalSessions(), await this._getCatalog(true));
+    const defaultLabel = effortId === undefined ? '模型默认' : (reasoning.efforts.find(effort => effort.id === effortId)?.name ?? effortId);
+    await this._reply(message, `✅ 思考强度已设置为：${defaultLabel}`);
+  }
+
+  _formatReasoningOptions(selection, catalog) {
+    const model = this._modelFor(catalog, selection.provider, selection.model);
+    const reasoning = model?.reasoning;
+    if (!reasoning?.efforts?.length) return '当前模型没有可配置的思考强度。';
+    return reasoning.efforts.map((effort, index) => `${index + 1}. ${effort.name ?? effort.id} · ${effort.id}`).join('\n');
+  }
+
+  async _commandPermission(message, argument) {
+    const catalog = this._permissionCatalog();
+    const options = (catalog?.options ?? []).filter(option => option.value !== 'custom');
+    if (options.length === 0) {
+      await this._reply(message, '当前没有可用权限预设。');
+      return;
+    }
+    const current = await this._sessionDetails(this.state.currentSessionId, await this._normalSessions(), await this._getCatalog());
+    const currentValue = current?.permission ?? null;
+    if (!argument) {
+      const lines = ['权限预设：'];
+      for (let index = 0; index < options.length; index += 1) {
+        const option = options[index];
+        const mark = option.value === currentValue ? '（当前）' : '';
+        lines.push(`${index + 1}. ${option.name ?? option.value}${option.description ? ` — ${option.description}` : ''}${mark}`);
+      }
+      if (currentValue && !options.some(option => option.value === currentValue)) {
+        lines.push('', `当前会话使用的是自定义组合：${currentValue}`);
+      }
+      lines.push('', '/permission <编号或名称> 设置当前会话权限。');
+      await this._reply(message, lines.join('\n'));
+      return;
+    }
+    let choice = null;
+    if (/^\d+$/.test(argument)) choice = options[Number(argument) - 1] ?? null;
+    else {
+      choice = options.find(option => option.value === argument)
+        ?? options.find(option => (option.name ?? '').toLowerCase() === argument.toLowerCase())
+        ?? options.find(option => option.value.startsWith(argument))
+        ?? null;
+    }
+    if (!choice) {
+      await this._reply(message, `找不到权限预设：${argument}\n\n先发送 /permission 查看可选编号和名称。`);
+      return;
+    }
+    if (!this.state.currentSessionId) {
+      await this._reply(message, '当前没有选中对话。先用 /use 选择对话，或 /new 新建。');
+      return;
+    }
+    const selection = await this._doSetPermission(choice.value);
+    await this._reply(message, `✅ 当前会话权限：${selection.currentValue}`);
+  }
+
+  async _sendPlainPrompt(chatId, text, mode, explicit = false) {
+    try {
+      await this._doPrompt(text, mode);
+      if (explicit) await this._trySendTo(chatId, `已接收（${mode === 'steer' ? 'steer' : '排队'}），正在发送给当前对话。`);
+    } catch (error) {
+      await this._trySendTo(chatId, `❌ ${errorMessage(error)}`);
+    }
+  }
+
+  async _doSelectWorkspace(workspaceId) {
+    const workspaces = this._listWorkspaces();
+    const workspace = workspaces.find(item => item.id === workspaceId);
+    if (!workspace) throw new Error('工作区不存在');
+    this.state.currentWorkspaceId = workspace.id;
+    const rows = await this._normalSessions();
+    const inWorkspace = this._sessionsInWorkspace(rows, workspace.id);
+    const existing = inWorkspace.find(row => row.sessionId === this.state.currentSessionId);
+    if (!existing) this.state.currentSessionId = inWorkspace[0]?.sessionId ?? null;
+    await this._saveState();
+    this.watcherAbort?.abort();
+    this.watcherAbort = null;
+    this.watcherGeneration += 1;
+    await this._abandonAllLiveTurns('已切换工作区。');
+    this._refreshWatcher();
+  }
+
+  async _doSelectSession(sessionId) {
+    const rows = await this._normalSessions();
+    const row = rows.find(item => item.sessionId === sessionId);
+    if (!row) throw new Error('对话不存在或已归档');
+    this.state.currentSessionId = row.sessionId;
+    if (row.workspaceId) this.state.currentWorkspaceId = row.workspaceId;
+    await this._saveState();
+    this.watcherAbort?.abort();
+    this.watcherAbort = null;
+    this.watcherGeneration += 1;
+    await this._abandonAllLiveTurns('已切换对话。');
+    this._refreshWatcher();
+  }
+
+  async _doCreateSession() {
+    const workspaceId = this.state.currentWorkspaceId;
+    if (!workspaceId) throw new Error('还没有选择工作区，请先用 /ws 选择或先在桌面端添加工作区');
+    const created = await this.ctx.sessionController.create({ workspaceId });
+    this.state.currentSessionId = String(created.sessionId);
+    await this._saveState();
+    this.watcherAbort?.abort();
+    this.watcherAbort = null;
+    this.watcherGeneration += 1;
+    await this._abandonAllLiveTurns('已新建对话。');
+    this._refreshWatcher();
+    return created;
+  }
+
+  async _doPrompt(text, mode = 'queue') {
+    const sessionId = this.state.currentSessionId;
+    if (!sessionId) throw new Error('当前没有选中对话，请先用 /use 或 /new');
+    const requestId = `feishu-${randomUUID()}`;
+    const request = {
+      requestId,
+      sessionId,
+      mode: mode === 'steer' ? 'steer' : 'queue',
+      content: [{ type: 'text', text }],
+      ...(localTimeZone() === undefined ? {} : { clientTimeZone: localTimeZone() }),
+    };
+    await this.ctx.sessionController.prompt(request, new AbortController().signal);
+    return requestId;
+  }
+
+  async _doStop() {
+    const sessionId = this.state.currentSessionId;
+    if (!sessionId) throw new Error('当前没有选中对话');
+    await this.ctx.sessionController.cancel({ sessionId });
+  }
+
+  async _doSetModel(provider, model, reasoning) {
+    const sessionId = this.state.currentSessionId;
+    if (!sessionId) throw new Error('当前没有选中对话');
+    const current = await this._sessionDetails(sessionId, await this._normalSessions(), await this._getCatalog());
+    const previous = current?.selection ?? null;
+    const sameRoute = previous?.provider === provider && previous?.model === model;
+    let effort;
+    if (sameRoute) {
+      if (typeof previous?.reasoningEffort === 'string') effort = previous.reasoningEffort;
+    } else if (reasoning?.defaultEffort) {
+      effort = reasoning.defaultEffort;
+    }
+    const request = {
+      sessionId,
+      provider,
+      model,
+      ...(effort === undefined ? {} : { reasoningEffort: effort }),
+    };
+    return this.ctx.sessionController.selectModel(request);
+  }
+
+  async _doSetReasoning(provider, model, effortId) {
+    const sessionId = this.state.currentSessionId;
+    if (!sessionId) throw new Error('当前没有选中对话');
+    const request = {
+      sessionId,
+      provider,
+      model,
+      ...(effortId === undefined ? {} : { reasoningEffort: effortId }),
+    };
+    return this.ctx.sessionController.selectModel(request);
+  }
+
+  async _doSetPermission(preset) {
+    const sessionId = this.state.currentSessionId;
+    if (!sessionId) throw new Error('当前没有选中对话');
+    let resolved;
+    try {
+      resolved = await this.ctx.sessionController.resolveAgent(sessionId);
+    } catch (error) {
+      throw new Error(`无法恢复当前对话：${errorMessage(error)}`);
+    }
+    if (resolved?.error) throw new Error(`无法恢复当前对话：${errorMessage(resolved.error)}`);
+    const selection = this.ctx.permissionPresets.setPreset({ sessionId, preset });
+    return selection;
+  }
+
+  async _doSetOptions(patch) {
+    if (patch?.promptMode === 'queue' || patch?.promptMode === 'steer') this.state.promptMode = patch.promptMode;
+    if (typeof patch?.showTools === 'boolean') this.state.showTools = patch.showTools;
+    if (typeof patch?.showReasoning === 'boolean') this.state.showReasoning = patch.showReasoning;
+    await this._saveState();
+  }
+
+  // ── Owner-only Remote methods used by client.js ───────────────────────────
+
+  _remoteOwnerOnly() {
+    const invocation = this.ctx.invocation;
+    // In-process calls (Feishu handlers, tests, direct Host code) carry no
+    // invocation and are treated as the local owner. Wire calls carry a Peer
+    // principal, which must be the owner.
+    return invocation === undefined || invocation.peer?.principal?.kind === 'owner';
+  }
+
+  async status() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      return await this._buildStatusPayload();
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async saveCredentials(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      const appId = String(request?.appId ?? '').trim();
+      const appSecret = String(request?.appSecret ?? '').trim();
+      if (!appId || !appSecret) throw new Error('App ID 和 App Secret 都不能为空');
+      await this._saveCredentials(appId, appSecret);
+      if (this.state.enabled) {
+        if (this.channel !== null) await this._stopBot();
+        void this._connectBot();
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async testConnection() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      if (!this.appId || !this.appSecret) throw new Error('请先保存 App ID 和 App Secret');
+      if (this.botOnline && this.channel) {
+        return { ok: true, message: `机器人已在线${this.botName || this.channel.botIdentity?.name ? `：${this.botName || this.channel.botIdentity?.name}` : ''}` };
+      }
+      const probe = this._createChannel();
+      try {
+        await probe.connect();
+        const name = probe.botIdentity?.name;
+        this.botName = name ?? this.botName;
+        return { ok: true, message: `连接成功${name ? `：${name}` : ''}` };
+      } finally {
+        await this._disposeChannel(probe);
+      }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async setEnabled(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      const enabled = request?.enabled === true;
+      if (enabled && (!this.appId || !this.appSecret)) throw new Error('请先保存 App ID 和 App Secret');
+      this.state.enabled = enabled;
+      await this._saveState();
+      if (enabled) {
+        if (this.channel === null) void this._connectBot();
+        else if (this.botOnline) this._refreshWatcher();
+        else {
+          await this._stopBot();
+          void this._connectBot();
+        }
+      } else {
+        this.lastError = null;
+        await this._stopBot();
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async clearCredentials() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      this.state.enabled = false;
+      await this._saveState();
+      await this._stopBot();
+      await this._deleteCredentials();
+      this.botName = '';
+      this.lastError = null;
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async beginBinding() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      if (!this.state.enabled || !this.channel || !this.botOnline) throw new Error('请先启用机器人并等待在线');
+      if (this.state.ownerOpenId) throw new Error('已经绑定控制用户；如需更换，请先解除绑定');
+      const code = String(randomInt(0, 100_000_000)).padStart(8, '0');
+      this.bindInvitation = { code, expiresAt: Date.now() + BIND_TTL_MS };
+      return { ok: true, code, expiresAt: this.bindInvitation.expiresAt };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async cancelBinding() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    this.bindInvitation = null;
+    return { ok: true };
+  }
+
+  async unbindOwner() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      this.state.ownerOpenId = null;
+      this.state.ownerChatId = null;
+      this.bindInvitation = null;
+      await this._saveState();
+      this._applyChannelPolicy();
+      this._stopWatcher();
+      await this._abandonAllLiveTurns('控制用户已解除绑定。');
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async selectWorkspace(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      await this._doSelectWorkspace(String(request?.workspaceId ?? ''));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async selectSession(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      await this._doSelectSession(String(request?.sessionId ?? ''));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async createSession() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      await this._doCreateSession();
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async setModel(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      const catalog = await this._getCatalog(true);
+      const provider = String(request?.provider ?? '');
+      const model = String(request?.model ?? '');
+      if (!provider || !model) throw new Error('必须提供 provider 和 model');
+      const info = this._modelFor(catalog, provider, model);
+      if (!info) throw new Error('模型不在当前可用目录中');
+      await this._doSetModel(provider, model, info.reasoning);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async setReasoning(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      const catalog = await this._getCatalog(true);
+      const current = await this._sessionDetails(this.state.currentSessionId, await this._normalSessions(), catalog);
+      const selection = current?.selection;
+      if (!selection) throw new Error('当前没有可用模型选择');
+      const model = this._modelFor(catalog, selection.provider, selection.model);
+      const effort = String(request?.effort ?? '').trim();
+      let effortId;
+      if (effort === '' || effort === 'default' || effort === 'auto') effortId = undefined;
+      else effortId = model?.reasoning?.efforts?.find?.(item => item.id === effort)?.id;
+      if (effort !== '' && effort !== 'default' && effort !== 'auto' && !effortId) throw new Error('该模型不支持这个思考强度');
+      await this._doSetReasoning(selection.provider, selection.model, effortId);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async setPermission(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      const preset = String(request?.preset ?? '');
+      if (!preset) throw new Error('必须提供 preset');
+      const selection = await this._doSetPermission(preset);
+      return { ok: true, currentValue: selection.currentValue };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async setOptions(request) {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      await this._doSetOptions(request ?? {});
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async stopSession() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      await this._doStop();
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+}
+
+export default FeishuRemoteService;

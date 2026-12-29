@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Big Fat Fish Remote Whip",
+    "description": "BFF-RW (Big Fat Fish Remote Whip) connects a bound Feishu private chat to local DSH sessions. Switch workspaces and conversations, send messages, watch live progress, and change the model, reasoning effort, and permission preset.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "大肥鱼远程鞭打插件",
+    "description": "BFF-RW（Big Fat Fish Remote Whip）：把绑定的飞书私聊接入本地 DSH 会话，选择工作区和对话、新建对话、发送消息、实时查看进度，并切换模型、思考强度和权限预设。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

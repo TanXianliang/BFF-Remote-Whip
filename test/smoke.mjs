@@ -1,0 +1,395 @@
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import os from 'node:os';
+import { rm, mkdtemp } from 'node:fs/promises';
+import FeishuRemoteService from '../index.js';
+
+const tempDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-feishu-remote-test-'));
+
+const workspaces = [
+  {
+    id: 'ws-1',
+    title: 'Test workspace',
+    defaultEnvironmentId: 'env-1',
+    sessionIds: ['sess-1', 'sess-2'],
+  },
+];
+
+const sessions = [
+  { sessionId: 'sess-1', title: 'Existing conversation', workspaceId: 'ws-1', running: false, updatedAt: 10, blank: false },
+  { sessionId: 'sess-2', title: 'New conversation', workspaceId: 'ws-1', running: false, updatedAt: 20, blank: false },
+];
+
+const catalog = {
+  default: { provider: 'p', model: 'm1', reasoningEffort: 'max' },
+  groups: [
+    {
+      id: 'p',
+      name: 'Provider',
+      models: [
+        {
+          id: 'm1',
+          name: 'Model One',
+          reasoning: {
+            defaultEffort: 'max',
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'max', name: 'Max' },
+            ],
+          },
+        },
+        { id: 'm2', name: 'Model Two', reasoning: { defaultEffort: 'high', efforts: [{ id: 'high', name: 'High' }] } },
+      ],
+    },
+  ],
+  failures: [],
+};
+
+const calls = {
+  prompt: [],
+  selectModel: [],
+  setPreset: [],
+  create: [],
+  follow: [],
+};
+
+const ctx = {
+  reflect: { provide() {} },
+  logger: { info() {}, warn() {}, error() {} },
+  credentials: {
+    async readRecord() { return undefined; },
+    async modifyRecord(_key, mutate) { return mutate(undefined); },
+    async deleteRecord() {},
+  },
+  workspaceRegistry: {
+    archivedSessionIds: [],
+    environments: {
+      get(id) { return id === 'env-1' ? { resources: [{ path: 'C:\\workspace' }] } : undefined; },
+      mainDirectory(id) { assert.equal(id, 'env-1'); return 'C:\\workspace'; },
+    },
+    list() { return workspaces; },
+    resolveBySession(id) { return id === 'sess-1' || id === 'sess-2' ? workspaces[0] : undefined; },
+  },
+  sessionController: {
+    async list() {
+      return {
+        items: sessions.map(item => ({
+          ...item,
+          projections: { values: { title: item.title } },
+        })),
+      };
+    },
+    async state({ sessionId }) {
+      return { sessionId, running: false, active: false, queue: [], pendingInput: [] };
+    },
+    async projections({ sessionId }) {
+      return {
+        kind: 'sequenced',
+        asOfSeq: 5,
+        values: {
+          title: sessionId === 'sess-2' ? 'New conversation' : 'Existing conversation',
+          modelSelection: { next: { provider: 'p', model: 'm1', reasoningEffort: 'max' }, lastUsed: null },
+          permissions: { currentValue: 'danger-full-access' },
+        },
+      };
+    },
+    async prompt(request) {
+      calls.prompt.push(request);
+      return { accepted: true };
+    },
+    async create(request) {
+      calls.create.push(request);
+      return { sessionId: 'sess-2' };
+    },
+    async cancel() { return { accepted: true }; },
+    async selectModel(request) {
+      calls.selectModel.push(request);
+      return { selected: { provider: request.provider, model: request.model, ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}) } };
+    },
+    async resolveAgent(sessionId) { return { agent: { id: sessionId } }; },
+    async *follow(request, signal) {
+      calls.follow.push(request);
+      yield {
+        type: 'snapshot',
+        header: { id: request.address.sessionId },
+        cursor: 0,
+        records: [],
+        hasMore: false,
+        projections: { asOfSeq: 0, values: {} },
+        assistantStream: { revision: 0 },
+      };
+      yield { type: 'event', event: { type: 'turn/start', data: { turn: 2 } } };
+      yield {
+        type: 'assistant-stream',
+        frame: { type: 'start', attemptId: 'attempt-2', revision: 1, startedAfterSeq: 0, turn: 2, step: 0 },
+      };
+      yield {
+        type: 'assistant-stream',
+        frame: {
+          type: 'chunk', attemptId: 'attempt-2', revision: 1, index: 0, time: Date.now(),
+          chunk: { type: 'text-delta', index: 0, text: 'watcher output' },
+        },
+      };
+      yield {
+        type: 'event',
+        event: {
+          type: 'assistant/message',
+          data: { turn: 2, step: 0, message: { content: [{ type: 'text', text: 'watcher final' }] } },
+        },
+      };
+      yield { type: 'event', event: { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } } };
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    },
+  },
+  modelController: {
+    async catalog() { return catalog; },
+  },
+  permissionPresets: {
+    catalog() {
+      return {
+        options: [
+          { value: 'workspace-write', name: 'workspace-write' },
+          { value: 'danger-full-access', name: 'danger-full-access' },
+        ],
+        defaultOptions: [],
+        defaultPreset: 'workspace-write',
+      };
+    },
+    setPreset(request) {
+      calls.setPreset.push(request);
+      return { currentValue: request.preset };
+    },
+  },
+};
+
+class FakeChannel {
+  constructor() {
+    this.sent = [];
+    this.nextId = 0;
+  }
+  async send(target, input) {
+    const id = `message-${++this.nextId}`;
+    const message = { id, target, text: input.text };
+    this.sent.push(message);
+    return { messageId: id };
+  }
+  async editMessage(id, text) {
+    const message = this.sent.find(item => item.id === id);
+    if (!message) throw new Error(`unknown message ${id}`);
+    message.text = text;
+  }
+  updatePolicy(policy) {
+    this.policy = policy;
+  }
+}
+
+const service = new FeishuRemoteService(ctx);
+service.statePath = path.join(tempDir, 'state.json');
+service.state = {
+  enabled: false,
+  ownerOpenId: null,
+  ownerChatId: null,
+  currentWorkspaceId: null,
+  currentSessionId: null,
+  promptMode: 'queue',
+  showTools: true,
+  showReasoning: true,
+};
+const channel = new FakeChannel();
+service.channel = channel;
+service.botOnline = true;
+service.botName = 'Test bot';
+service.bindInvitation = { code: '12345678', expiresAt: Date.now() + 60_000 };
+
+const ownerMessage = (text, extra = {}) => ({
+  chatType: 'p2p',
+  rawContentType: 'text',
+  senderId: 'ou_owner',
+  chatId: 'oc_chat',
+  messageId: `incoming-${Math.random().toString(36).slice(2)}`,
+  content: text,
+  ...extra,
+});
+
+// Binding: only the one-time code admits the owner.
+await service._processMessage(ownerMessage('/bind 00000000'));
+assert.equal(service.state.ownerOpenId, null);
+await service._processMessage(ownerMessage('/bind 12345678'));
+assert.equal(service.state.ownerOpenId, 'ou_owner');
+assert.equal(service.state.ownerChatId, 'oc_chat');
+assert.equal(channel.policy.dmMode, 'allowlist');
+assert.match(channel.sent.at(-1).text, /已绑定/);
+
+// Workspace selection auto-selects the newest conversation in that workspace.
+await service._doSelectWorkspace('ws-1');
+assert.equal(service.state.currentSessionId, 'sess-2');
+
+// Status lists model, effort, and permission from DSH projections.
+const status = await service.status();
+assert.equal(status.ok, true);
+assert.equal(status.currentSession.modelLabel, 'Provider / Model One');
+assert.equal(status.currentSession.effortLabel, 'Max');
+assert.equal(status.currentSession.permission, 'danger-full-access');
+assert.equal(status.sessions.length, 2);
+
+// Plain text becomes a DSH prompt with a generated request id.
+await service._processMessage(ownerMessage('请检查项目状态'));
+assert.equal(calls.prompt.length, 1);
+assert.equal(calls.prompt[0].sessionId, 'sess-2');
+assert.equal(calls.prompt[0].mode, 'queue');
+assert.match(calls.prompt[0].content[0].text, /请检查项目状态/);
+assert.match(calls.prompt[0].requestId, /^feishu-/);
+
+// A command reply works while the owner is bound.
+await service._handleCommand(ownerMessage('/help'), '/help');
+assert.match(channel.sent.at(-1).text, /\/permission/);
+
+async function commandReply(command) {
+  const before = channel.sent.length;
+  await service._handleCommand(ownerMessage(command), command);
+  assert.ok(channel.sent.length > before, `no reply for ${command}`);
+  return channel.sent.at(-1).text;
+}
+
+assert.match(await commandReply('/ws'), /Test workspace/);
+assert.match(await commandReply('/sessions'), /New conversation/);
+assert.match(await commandReply('/status'), /danger-full-access/);
+assert.match(await commandReply('/model'), /Model One/);
+assert.match(await commandReply('/reasoning'), /Low/);
+assert.match(await commandReply('/permission'), /workspace-write/);
+await commandReply('/use 1');
+await commandReply('/model 1');
+await commandReply('/reasoning 1');
+await commandReply('/permission 2');
+await commandReply('/queue hello from smoke');
+assert.equal(calls.prompt.at(-1).mode, 'queue');
+await commandReply('/steer hello from smoke');
+assert.equal(calls.prompt.at(-1).mode, 'steer');
+await commandReply('/new');
+assert.equal(calls.create.at(-1).workspaceId, 'ws-1');
+assert.match(await commandReply('/stop'), /停止/);
+assert.match(await commandReply('/bogus'), /未知命令/);
+
+// Model / effort / permission commands call the native setters.
+await service._doSetModel('p', 'm2', catalog.groups[0].models[1].reasoning);
+assert.equal(calls.selectModel.at(-1).reasoningEffort, 'high');
+await service._doSetReasoning('p', 'm1', 'low');
+assert.equal(calls.selectModel.at(-1).reasoningEffort, 'low');
+await service._doSetPermission('workspace-write');
+assert.equal(calls.setPreset.at(-1).preset, 'workspace-write');
+
+// Live turn: one message starts as a placeholder and is edited into the final card.
+const before = channel.sent.length;
+const generation = service.watcherGeneration;
+await service._onSessionEvent('sess-2', { type: 'turn/start', data: { turn: 1 } }, generation);
+assert.equal(channel.sent.length, before + 1);
+const liveId = channel.sent.at(-1).id;
+await service._onSessionEvent('sess-2', {
+  type: 'user/message', data: { content: [{ type: 'text', text: '隐藏上下文' }], source: { kind: 'runner' } },
+}, generation);
+await service._onSessionEvent('sess-2', {
+  type: 'user/message', data: { content: [{ type: 'text', text: '真实用户输入' }], source: { kind: 'user' } },
+}, generation);
+service._onAssistantStream({
+  type: 'start', attemptId: 'attempt-1', revision: 1, startedAfterSeq: 0, turn: 1, step: 0,
+}, generation);
+service._onAssistantStream({
+  type: 'chunk', attemptId: 'attempt-1', revision: 1, index: 0, time: Date.now(),
+  chunk: { type: 'text-delta', index: 0, text: '临时输出' },
+}, generation);
+await service._onSessionEvent('sess-2', {
+  type: 'tool/call', data: { turn: 1, step: 0, callId: 'call-1', name: 'bash', arguments: '{"cmd":"git status"}' },
+}, generation);
+await service._onSessionEvent('sess-2', {
+  type: 'tool/result', data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'clean' }], source: { callId: 'call-1' } } },
+}, generation);
+await service._onSessionEvent('sess-2', {
+  type: 'assistant/message', data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: '最终回答' }] } },
+}, generation);
+await service._onSessionEvent('sess-2', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, generation);
+const finalMessage = channel.sent.find(item => item.id === liveId);
+assert.match(finalMessage.text, /已完成/);
+assert.match(finalMessage.text, /最终回答/);
+assert.match(finalMessage.text, /bash/);
+assert.match(finalMessage.text, /真实用户输入/);
+assert.doesNotMatch(finalMessage.text, /隐藏上下文/);
+assert.doesNotMatch(finalMessage.text, /临时输出/);
+
+// A failed assistant attempt is removed before retry; its text never becomes final.
+const beforeRetry = channel.sent.length;
+await service._onSessionEvent('sess-2', { type: 'turn/start', data: { turn: 2 } }, generation);
+assert.equal(channel.sent.length, beforeRetry + 1);
+const retryId = channel.sent.at(-1).id;
+service._onAssistantStream({
+  type: 'start', attemptId: 'attempt-bad', revision: 1, startedAfterSeq: 0, turn: 2, step: 0,
+}, generation);
+service._onAssistantStream({
+  type: 'chunk', attemptId: 'attempt-bad', revision: 1, index: 0, time: Date.now(),
+  chunk: { type: 'text-delta', index: 0, text: '失败前缀' },
+}, generation);
+service._onAssistantStream({
+  type: 'end', attemptId: 'attempt-bad', revision: 1, index: 1,
+  outcome: { kind: 'committed', eventType: 'assistant/attempt', seq: 1 },
+}, generation);
+await service._onSessionEvent('sess-2', {
+  type: 'assistant/attempt', data: { turn: 2, step: 0 },
+}, generation);
+service._onAssistantStream({
+  type: 'start', attemptId: 'attempt-good', revision: 2, startedAfterSeq: 0, turn: 2, step: 0,
+}, generation);
+service._onAssistantStream({
+  type: 'chunk', attemptId: 'attempt-good', revision: 2, index: 0, time: Date.now(),
+  chunk: { type: 'text-delta', index: 0, text: '重试输出' },
+}, generation);
+await service._onSessionEvent('sess-2', {
+  type: 'assistant/message', data: { turn: 2, step: 0, message: { content: [{ type: 'text', text: '重试后回答' }] } },
+}, generation);
+await service._onSessionEvent('sess-2', { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }, generation);
+const retryMessage = channel.sent.find(item => item.id === retryId);
+assert.match(retryMessage.text, /重试后回答/);
+assert.doesNotMatch(retryMessage.text, /失败前缀/);
+assert.doesNotMatch(retryMessage.text, /重试输出/);
+
+// Switching workspace/conversation persists the bound state.
+await service._doSelectSession('sess-1');
+assert.equal(service.state.currentSessionId, 'sess-1');
+const saved = JSON.parse(await import('node:fs/promises').then(fs => fs.readFile(service.statePath, 'utf8')));
+assert.equal(saved.currentSessionId, 'sess-1');
+
+// The real Feishu SDK can construct its long-connection client with our options.
+service.appId = 'cli_smoke_test';
+service.appSecret = 'smoke-secret';
+const realChannel = service._createChannel();
+assert.equal(typeof realChannel.connect, 'function');
+assert.equal(typeof realChannel.send, 'function');
+assert.equal(typeof realChannel.editMessage, 'function');
+service._applyChannelPolicy(realChannel);
+assert.equal(realChannel.getPolicy().dmMode, 'allowlist');
+
+// The full watcher wiring consumes follow frames and finalizes a Feishu card.
+service.state.enabled = true;
+service.state.ownerOpenId = 'ou_owner';
+service.state.ownerChatId = 'oc_chat';
+const watchedBefore = channel.sent.length;
+const watcherAbort = new AbortController();
+service.watcherAbort = watcherAbort;
+const watcherGeneration = ++service.watcherGeneration;
+const watcher = service._runWatcher('sess-2', watcherGeneration, watcherAbort.signal);
+await new Promise(resolve => setTimeout(resolve, 200));
+assert.ok(calls.follow.length > 0);
+assert.equal(calls.follow.at(-1).maxMessages, 500);
+assert.deepEqual(calls.follow.at(-1).turnWindow, { minMessages: 50, minTurns: 2 });
+const watchedMessage = channel.sent.slice(watchedBefore).find(item => /watcher final/.test(item.text));
+assert.ok(watchedMessage, 'watcher should finalize a live card');
+service._stopWatcher();
+service.state.enabled = false;
+await watcher;
+
+// Wire calls from a non-owner principal are refused by the plugin guard.
+ctx.invocation = { peer: { principal: { kind: 'guest' } } };
+const denied = await service.status();
+assert.equal(denied.ok, false);
+delete ctx.invocation;
+
+await rm(tempDir, { recursive: true, force: true });
+console.log('smoke OK');

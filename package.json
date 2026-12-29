@@ -1,0 +1,55 @@
+{
+  "name": "@local/dsh-feishu-remote",
+  "version": "0.1.0",
+  "private": true,
+  "description": "大肥鱼远程鞭打插件 (BFF-RW / Big Fat Fish Remote Whip) — Feishu private-chat remote control for local DeepSeek Harness sessions.",
+  "type": "module",
+  "main": "index.js",
+  "icon": "./icon.svg",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TanXianliang/BFF-Remote-Whip.git"
+  },
+  "homepage": "https://github.com/TanXianliang/BFF-Remote-Whip#readme",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "format.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.3.0",
+    "@larksuiteoapi/node-sdk": "1.78.0"
+  },
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check client.js && node --check format.js",
+    "test": "node test/smoke.mjs"
+  }
+}
