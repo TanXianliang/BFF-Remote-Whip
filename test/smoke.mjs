@@ -169,18 +169,36 @@ class FakeChannel {
   }
   async send(target, input) {
     const id = `message-${++this.nextId}`;
-    const message = { id, target, text: input.text };
+    const message = input.card
+      ? { id, target, kind: 'card', card: structuredClone(input.card) }
+      : { id, target, kind: 'text', text: input.text };
     this.sent.push(message);
     return { messageId: id };
   }
   async editMessage(id, text) {
     const message = this.sent.find(item => item.id === id);
     if (!message) throw new Error(`unknown message ${id}`);
+    if (message.kind === 'card') throw new Error(`cannot edit card as text ${id}`);
     message.text = text;
+  }
+  async updateCard(id, card) {
+    const message = this.sent.find(item => item.id === id);
+    if (!message) throw new Error(`unknown message ${id}`);
+    if (message.kind !== 'card') throw new Error(`not a card message ${id}`);
+    message.card = structuredClone(card);
   }
   updatePolicy(policy) {
     this.policy = policy;
   }
+}
+
+function cardText(card) {
+  if (!card) return '';
+  const title = card.header?.title?.content ?? '';
+  const body = (card.elements ?? [])
+    .map(element => element.content ?? '')
+    .join('\n');
+  return `${title}\n${body}`;
 }
 
 const service = new FeishuRemoteService(ctx);
@@ -278,12 +296,21 @@ assert.equal(calls.selectModel.at(-1).reasoningEffort, 'low');
 await service._doSetPermission('workspace-write');
 assert.equal(calls.setPreset.at(-1).preset, 'workspace-write');
 
-// Live turn: one message starts as a placeholder and is edited into the final card.
+// Live turn: a compact progress card carries model, effort, permission and
+// steps; after completion the conclusion is sent as a separate message.
 const before = channel.sent.length;
 const generation = service.watcherGeneration;
 await service._onSessionEvent('sess-2', { type: 'turn/start', data: { turn: 1 } }, generation);
 assert.equal(channel.sent.length, before + 1);
 const liveId = channel.sent.at(-1).id;
+assert.equal(channel.sent.at(-1).kind, 'card');
+const liveIntro = cardText(channel.sent.at(-1).card);
+assert.match(liveIntro, /Test bot 正在执行/);
+assert.match(liveIntro, /模型：Model One/);
+assert.match(liveIntro, /思考强度：Max/);
+assert.match(liveIntro, /权限：danger-full-access/);
+assert.match(liveIntro, /… 正在分析任务/);
+assert.match(liveIntro, /最终结果完成后单独发送/);
 await service._onSessionEvent('sess-2', {
   type: 'user/message', data: { content: [{ type: 'text', text: '隐藏上下文' }], source: { kind: 'runner' } },
 }, generation);
@@ -307,13 +334,21 @@ await service._onSessionEvent('sess-2', {
   type: 'assistant/message', data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: '最终回答' }] } },
 }, generation);
 await service._onSessionEvent('sess-2', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, generation);
-const finalMessage = channel.sent.find(item => item.id === liveId);
-assert.match(finalMessage.text, /已完成/);
-assert.match(finalMessage.text, /最终回答/);
-assert.match(finalMessage.text, /bash/);
-assert.match(finalMessage.text, /真实用户输入/);
-assert.doesNotMatch(finalMessage.text, /隐藏上下文/);
-assert.doesNotMatch(finalMessage.text, /临时输出/);
+const finalCardMessage = channel.sent.find(item => item.id === liveId);
+assert.equal(finalCardMessage.kind, 'card');
+const finalCard = cardText(finalCardMessage.card);
+assert.match(finalCard, /Test bot 任务已完成/);
+assert.match(finalCard, /最终结果见下一条消息/);
+assert.match(finalCard, /模型：Model One/);
+assert.match(finalCard, /思考强度：Max/);
+assert.match(finalCard, /权限：danger-full-access/);
+assert.match(finalCard, /✓ 执行工具（1 个）/);
+assert.match(finalCard, /✓ 整理结论/);
+assert.match(finalCard, /工具：bash/);
+assert.doesNotMatch(finalCard, /最终回答|临时输出|隐藏上下文|真实用户输入/);
+const firstConclusion = channel.sent.at(-1);
+assert.equal(firstConclusion.kind, 'text');
+assert.equal(firstConclusion.text, '最终回答');
 
 // A failed assistant attempt is removed before retry; its text never becomes final.
 const beforeRetry = channel.sent.length;
@@ -345,10 +380,13 @@ await service._onSessionEvent('sess-2', {
   type: 'assistant/message', data: { turn: 2, step: 0, message: { content: [{ type: 'text', text: '重试后回答' }] } },
 }, generation);
 await service._onSessionEvent('sess-2', { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }, generation);
-const retryMessage = channel.sent.find(item => item.id === retryId);
-assert.match(retryMessage.text, /重试后回答/);
-assert.doesNotMatch(retryMessage.text, /失败前缀/);
-assert.doesNotMatch(retryMessage.text, /重试输出/);
+const retryCardMessage = channel.sent.find(item => item.id === retryId);
+const retryCard = cardText(retryCardMessage.card);
+assert.match(retryCard, /Test bot 任务已完成/);
+assert.doesNotMatch(retryCard, /重试后回答|失败前缀|重试输出/);
+const retryConclusion = channel.sent.at(-1);
+assert.equal(retryConclusion.kind, 'text');
+assert.equal(retryConclusion.text, '重试后回答');
 
 // Switching workspace/conversation persists the bound state.
 await service._doSelectSession('sess-1');
@@ -363,6 +401,7 @@ const realChannel = service._createChannel();
 assert.equal(typeof realChannel.connect, 'function');
 assert.equal(typeof realChannel.send, 'function');
 assert.equal(typeof realChannel.editMessage, 'function');
+assert.equal(typeof realChannel.updateCard, 'function');
 service._applyChannelPolicy(realChannel);
 assert.equal(realChannel.getPolicy().dmMode, 'allowlist');
 
@@ -379,11 +418,53 @@ await new Promise(resolve => setTimeout(resolve, 200));
 assert.ok(calls.follow.length > 0);
 assert.equal(calls.follow.at(-1).maxMessages, 500);
 assert.deepEqual(calls.follow.at(-1).turnWindow, { minMessages: 50, minTurns: 2 });
-const watchedMessage = channel.sent.slice(watchedBefore).find(item => /watcher final/.test(item.text));
-assert.ok(watchedMessage, 'watcher should finalize a live card');
+const watchedMessages = channel.sent.slice(watchedBefore);
+const watchedCardMessage = watchedMessages.find(item => item.kind === 'card');
+assert.ok(watchedCardMessage, 'watcher should send a progress card');
+assert.match(cardText(watchedCardMessage.card), /Test bot 任务已完成/);
+const watchedConclusion = watchedMessages.find(item => item.kind === 'text' && /watcher final/.test(item.text || ''));
+assert.ok(watchedConclusion, 'watcher should send the final conclusion');
 service._stopWatcher();
 service.state.enabled = false;
 await watcher;
+
+// If the interactive card is rejected, a plain-text progress message is used
+// and the final conclusion is still delivered as a separate message.
+const fallbackChannel = new FakeChannel();
+const rawFallbackSend = fallbackChannel.send.bind(fallbackChannel);
+fallbackChannel.send = async (target, input) => {
+  if (input.card) throw new Error('card not supported');
+  return rawFallbackSend(target, input);
+};
+const fallbackService = new FeishuRemoteService(ctx);
+fallbackService.statePath = path.join(tempDir, 'fallback-state.json');
+fallbackService.channel = fallbackChannel;
+fallbackService.botOnline = true;
+fallbackService.botName = 'Test bot';
+fallbackService.state.enabled = true;
+fallbackService.state.ownerOpenId = 'ou_owner';
+fallbackService.state.ownerChatId = 'oc_chat';
+const fallbackGeneration = fallbackService.watcherGeneration;
+await fallbackService._onSessionEvent('sess-2', { type: 'turn/start', data: { turn: 1 } }, fallbackGeneration);
+assert.equal(fallbackChannel.sent.length, 1);
+assert.equal(fallbackChannel.sent[0].kind, 'text');
+assert.match(fallbackChannel.sent[0].text, /Test bot 正在执行/);
+assert.match(fallbackChannel.sent[0].text, /模型：Model One/);
+assert.match(fallbackChannel.sent[0].text, /… 正在分析任务/);
+await fallbackService._onSessionEvent('sess-2', {
+  type: 'assistant/message',
+  data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: '回退模式结论' }] } },
+}, fallbackGeneration);
+await fallbackService._onSessionEvent('sess-2', {
+  type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } },
+}, fallbackGeneration);
+assert.equal(fallbackChannel.sent.length, 2);
+assert.equal(fallbackChannel.sent[0].kind, 'text');
+assert.match(fallbackChannel.sent[0].text, /Test bot 任务已完成/);
+assert.match(fallbackChannel.sent[0].text, /最终结果见下一条消息/);
+assert.doesNotMatch(fallbackChannel.sent[0].text, /回退模式结论/);
+assert.equal(fallbackChannel.sent[1].kind, 'text');
+assert.equal(fallbackChannel.sent[1].text, '回退模式结论');
 
 // Wire calls from a non-owner principal are refused by the plugin guard.
 ctx.invocation = { peer: { principal: { kind: 'guest' } } };

@@ -825,7 +825,7 @@ window.__ModuleLoader__.load({
                     : '还没有工作区。请先在 DSH 桌面端添加工作区。'),
           ),
           h('p', { className: 'fr-hint' },
-            '提示词、回复、工具摘要和思考内容（若开启）会经过飞书服务器；机器人只处理绑定用户的私聊消息。'),
+            '提示词、最终结论、工具名称和思考摘要（若开启）会经过飞书服务器；机器人只处理绑定用户的私聊消息。'),
         );
 
         const settingsTab = h(React.Fragment, null,
@@ -907,7 +907,7 @@ window.__ModuleLoader__.load({
                 disabled: isBusy,
                 onChange: event => void changeOption('showTools', event.target.checked),
               }),
-              h('span', null, '在实时进度中显示工具调用和结果摘要'),
+              h('span', null, '在进度卡中显示工具名称'),
             ),
             h('label', { className: 'fr-check' },
               h('input', {
@@ -916,7 +916,7 @@ window.__ModuleLoader__.load({
                 disabled: isBusy,
                 onChange: event => void changeOption('showReasoning', event.target.checked),
               }),
-              h('span', null, '在实时进度中显示思考内容'),
+              h('span', null, '在进度卡中显示思考摘要'),
             ),
           ),
         );

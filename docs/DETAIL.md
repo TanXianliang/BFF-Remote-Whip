@@ -29,6 +29,13 @@ Credentials are stored through DSH's credential store. The App Secret is never s
 
 Clearing the local credentials also cancels any pending QR setup, stops the bot, and removes the owner binding so a new app can be bound cleanly.
 
+## Message rendering
+
+- Each turn starts with a compact interactive progress card showing elapsed time, the current model, reasoning effort, permission, and stages (received → analyzing → running tools → preparing the conclusion).
+- The card does not stream the assistant text, full reasoning, or raw tool output. Tool names and a brief reasoning summary can be toggled under Runtime settings.
+- On completion the card turns green and says「最终结果见下一条消息」, then the final conclusion arrives as a separate message. Cancellation, errors, and output-limit endings recolor the card and send a result note as the next message.
+- If Feishu rejects the interactive card, the plugin falls back to a plain-text progress message while still sending the final conclusion separately.
+
 ## Commands
 
 - `/ws` — list workspaces; `/ws <number|name>` switch.
@@ -47,4 +54,4 @@ Plain text is sent to the current conversation. Only private messages from the b
 
 ## Limits
 
-This version supports text input and synchronizes the assistant text, tool summaries, turn status, and reasoning when enabled. It does not yet upload images/files or render interactive approval cards. QR creation needs local access to Feishu's accounts service; if Feishu rejects the automatic event-subscription update, the long connection must be enabled manually in the developer console. If Feishu returns `21001` for the account (for example a Doubao-account login), the account cannot run bots and must be replaced with a permitted Feishu account or company app. Feishu's cloud processes every prompt and mirrored message.
+This version supports text input and reports execution as a compact progress card plus a separate final-conclusion message. It does not yet upload images/files or render interactive approval cards. QR creation needs local access to Feishu's accounts service; if Feishu rejects the automatic event-subscription update, the long connection must be enabled manually in the developer console. If Feishu returns `21001` for the account (for example a Doubao-account login), the account cannot run bots and must be replaced with a permitted Feishu account or company app. Feishu's cloud processes every prompt and mirrored message.

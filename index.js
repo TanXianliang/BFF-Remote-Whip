@@ -25,9 +25,9 @@ import {
   helpText,
   maskIdentifier,
   pendingInputLabel,
+  formatDuration,
   reasoningOfMessage,
   shortId,
-  tailPreview,
   textOfMessage,
   turnEndText,
 } from './format.js';
@@ -56,8 +56,6 @@ const FEISHU_REMOTE_METHODS = [
 const CREDENTIAL_KEY = 'feishu-remote/credentials';
 const BIND_TTL_MS = 10 * 60 * 1000;
 const LIVE_UPDATE_MS = 1100;
-const LIVE_TEXT_LIMIT = 1700;
-const FINAL_CARD_LIMIT = 2200;
 const RECONNECT_MIN_MS = 5000;
 const RECONNECT_MAX_MS = 60000;
 const RECONNECT_WATCHDOG_MS = 60000;
@@ -159,26 +157,31 @@ function isOrdinarySessionRow(row) {
 }
 
 /**
- * One live turn rendered into a single Feishu text message that is edited in
- * place. Assistant text is assembled from the live `assistant-stream` frames
- * and the durable `assistant/message` records, so a committed step replaces
- * its transient preview without duplicating text.
+ * One live turn rendered as a compact Feishu progress card while it runs.
+ * When the turn ends the card switches to its completion state and the final
+ * answer is delivered as a separate message, mirroring a simple
+ * progress-card-plus-conclusion chat experience.
  */
 class LiveTurn {
-  constructor(service, { sessionId, turn, title, chatId }) {
+  constructor(service, { sessionId, turn, chatId, modelName, effortLabel, permissionLabel }) {
     this.service = service;
     this.sessionId = sessionId;
     this.turn = turn;
-    this.title = title;
     this.chatId = chatId;
+    this.modelName = modelName || '—';
+    this.effortLabel = effortLabel || '—';
+    this.permissionLabel = permissionLabel || '—';
     this.startedAt = Date.now();
+    this.finishedAt = null;
     this.userTexts = [];
     this.tools = [];
     this.finalSteps = new Map();
     this.reasoningByStep = new Map();
     this.liveAttempts = new Map();
     this.messageId = null;
+    this.mode = 'card';
     this.lastSent = '';
+    this.lastCard = '';
     this.timer = null;
     this.chain = Promise.resolve();
     this.ready = Promise.resolve();
@@ -188,13 +191,27 @@ class LiveTurn {
 
   async start() {
     if (!this.service._canDeliver()) return;
-    const initial = this._renderLive();
-    this.ready = this.service._sendTextTo(this.chatId, initial).then((result) => {
-      this.messageId = result?.messageId ?? null;
-      this.lastSent = initial;
-    }).catch((error) => {
-      this.service._log('warn', `feishu-remote: could not send live card: ${errorMessage(error)}`);
-    });
+    this.ready = (async () => {
+      const card = this._renderProgressCard();
+      try {
+        const result = await this.service._sendCardTo(this.chatId, card);
+        this.mode = 'card';
+        this.messageId = result?.messageId ?? null;
+        this.lastCard = JSON.stringify(card);
+        return;
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: could not send progress card, falling back to text: ${errorMessage(error)}`);
+      }
+      const text = this._renderProgressText();
+      try {
+        const result = await this.service._sendTextTo(this.chatId, text);
+        this.mode = 'text';
+        this.messageId = result?.messageId ?? null;
+        this.lastSent = text;
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: could not send progress message: ${errorMessage(error)}`);
+      }
+    })();
     await this.ready;
   }
 
@@ -316,24 +333,6 @@ class LiveTurn {
     }
   }
 
-  _combinedText() {
-    const byStep = new Map();
-    for (const [attemptId, attempt] of this.liveAttempts) {
-      const existing = byStep.get(attempt.step);
-      if (!existing || existing.source === 'final' || attempt.text.length >= existing.text.length) {
-        byStep.set(attempt.step, { step: attempt.step, text: attempt.text.trim(), source: attemptId });
-      }
-    }
-    for (const [step, text] of this.finalSteps) {
-      if (text.trim()) byStep.set(step, { step, text: text.trim(), source: 'final' });
-    }
-    return [...byStep.values()]
-      .sort((left, right) => left.step - right.step)
-      .map(item => item.text)
-      .filter(Boolean)
-      .join('\n\n');
-  }
-
   _finalAnswer() {
     const steps = [...this.finalSteps.entries()]
       .filter(([, text]) => text.trim())
@@ -357,63 +356,120 @@ class LiveTurn {
     return settled[settled.length - 1] ?? '';
   }
 
-  _toolLines(limit = 5) {
-    const recent = this.tools.slice(-limit);
-    if (recent.length === 0) return [];
-    return recent.map((tool) => {
-      const symbol = tool.status === 'running' ? '…' : tool.status === 'error' ? '✗' : '✓';
-      let line = `${symbol} ${tool.name}`;
-      if (tool.args.trim()) line += ` ${clipLine(tool.args, 80)}`;
-      if (tool.error) line += ` → ${clipLine(tool.error, 120)}`;
-      else if (tool.result.trim()) line += ` → ${clipLine(tool.result, 120)}`;
-      return line;
-    });
-  }
-
-  _header() {
-    const turnLabel = Number.isFinite(this.turn) ? `第 ${this.turn} 轮` : '当前轮次';
-    return `DSH · ${this.title || shortId(this.sessionId)} · ${turnLabel}`;
-  }
-
-  _renderLive() {
-    const lines = [`${this._header()} · 正在运行`];
-    if (this.userTexts.length > 0) {
-      lines.push('', `你：${clipLine(this.userTexts[this.userTexts.length - 1], 180)}`);
+  _toolStats() {
+    const total = this.tools.length;
+    const running = [...this.tools].reverse().find(tool => tool.status === 'running') ?? null;
+    const failed = this.tools.filter(tool => tool.status === 'error').length;
+    const names = [];
+    for (let index = this.tools.length - 1; index >= 0 && names.length < 4; index -= 1) {
+      const name = clipLine(this.tools[index].name, 24);
+      if (name && !names.includes(name)) names.unshift(name);
     }
-    const combined = this._combinedText();
-    if (combined) lines.push('', tailPreview(combined, LIVE_TEXT_LIMIT));
-    else lines.push('', '等待模型输出…');
-    if (this.service.state.showTools) {
-      const tools = this._toolLines(3);
-      if (tools.length > 0) lines.push('', '工具：', ...tools);
+    return { total, running, failed, names };
+  }
+
+  _progressHeader(final, abandonedNote) {
+    const name = String(this.service.botName || '大肥鱼').trim() || '大肥鱼';
+    if (abandonedNote) return { template: 'orange', title: `⏹ ${name} 任务已中止` };
+    if (!final) return { template: 'blue', title: `⏳ ${name} 正在执行` };
+    const kind = this.endReason?.kind ?? 'completed';
+    if (kind === 'completed') return { template: 'green', title: `✅ ${name} 任务已完成` };
+    if (kind === 'aborted') return { template: 'orange', title: `⏹ ${name} 任务已取消` };
+    if (kind === 'blocked') return { template: 'red', title: `⛔ ${name} 任务已阻止` };
+    if (kind === 'error') return { template: 'red', title: `❌ ${name} 任务出错` };
+    if (kind === 'max-tokens') return { template: 'yellow', title: `⚠️ ${name} 任务达到输出上限` };
+    if (kind === 'interrupted') return { template: 'orange', title: `⚠️ ${name} 任务已中断` };
+    if (kind === 'forked') return { template: 'grey', title: `🔀 ${name} 任务已分叉` };
+    return { template: 'grey', title: `ℹ️ ${name} 任务已结束` };
+  }
+
+  _progressSteps(final) {
+    const lines = ['✓ 已接收任务'];
+    const hasOutput = this._finalAnswer().length > 0;
+    const stats = this._toolStats();
+    if (!final && stats.total === 0 && !hasOutput) {
+      lines.push('… 正在分析任务');
+      return lines;
+    }
+    lines.push('✓ 分析任务');
+    if (stats.total > 0) {
+      if (final) {
+        lines.push(stats.failed > 0
+          ? `⚠ 执行工具（${stats.total} 个，${stats.failed} 个失败）`
+          : `✓ 执行工具（${stats.total} 个）`);
+      } else if (stats.running) {
+        lines.push(`… 正在执行工具（${stats.total} 个）`);
+      } else {
+        lines.push(`✓ 执行工具（${stats.total} 个）`);
+      }
+    }
+    if (final) {
+      if (hasOutput) {
+        lines.push(this.endReason?.kind === 'completed' || !this.endReason
+          ? '✓ 整理结论'
+          : '⚠ 已生成部分内容');
+      }
+    } else if ((hasOutput || stats.total > 0) && !stats.running) {
+      lines.push('… 正在整理结论');
+    }
+    return lines;
+  }
+
+  _progressFooter(final, abandonedNote) {
+    if (abandonedNote) return `本轮已中止：${clipLine(abandonedNote, 180)}`;
+    if (!final) return '最终结果完成后单独发送';
+    return this.endReason?.kind === 'completed' || !this.endReason
+      ? '最终结果见下一条消息'
+      : '结束说明见下一条消息';
+  }
+
+  _progressBody(final, abandonedNote) {
+    const elapsed = Math.max(0, (this.finishedAt ?? Date.now()) - this.startedAt);
+    const meta = [
+      `耗时：${formatDuration(elapsed) || '0 秒'}`,
+      `模型：${this.modelName}`,
+      `思考强度：${this.effortLabel}`,
+      `权限：${this.permissionLabel}`,
+    ];
+    const stats = this._toolStats();
+    const sections = [meta.join('\n'), '', this._progressSteps(final).join('\n')];
+    if (this.service.state.showTools && stats.names.length > 0) {
+      sections.push('', `工具：${stats.names.join('、')}`);
     }
     if (this.service.state.showReasoning) {
-      const reasoning = this._currentReasoning();
-      if (reasoning) lines.push('', '思考：', tailPreview(reasoning, 300));
+      const reasoning = clipLine(this._currentReasoning(), 180);
+      if (reasoning) sections.push('', `思考摘要：${reasoning}`);
     }
-    const text = lines.join('\n');
-    // The first placeholder uses channel.send(), which splits text messages at
-    // 3500 characters. Keep the live card on one message so later edits target
-    // the head that is actually visible to the owner.
-    return text.length <= 3300 ? text : `${text.slice(0, 240)}…\n${text.slice(-3000)}`;
+    sections.push('', this._progressFooter(final, abandonedNote));
+    return sections.join('\n');
   }
 
-  _renderFinal() {
+  _renderProgressCard({ final = false, abandonedNote = null } = {}) {
+    const header = this._progressHeader(final, abandonedNote);
+    return {
+      config: { wide_screen_mode: true },
+      header: {
+        template: header.template,
+        title: { tag: 'plain_text', content: header.title },
+      },
+      elements: [
+        { tag: 'markdown', content: this._progressBody(final, abandonedNote) },
+      ],
+    };
+  }
+
+  _renderProgressText({ final = false, abandonedNote = null } = {}) {
+    const header = this._progressHeader(final, abandonedNote);
+    return `${header.title}\n\n${this._progressBody(final, abandonedNote)}`;
+  }
+
+  _finalMessageText() {
     const ended = turnEndText(this.endReason);
-    const lines = [`${this._header()} · ${ended.title}`];
-    if (this.userTexts.length > 0) {
-      lines.push('', `你：${clipLine(this.userTexts[this.userTexts.length - 1], 180)}`);
-    }
-    const combined = this._combinedText();
-    if (combined) lines.push('', tailPreview(combined, FINAL_CARD_LIMIT));
-    else if (!ended.detail) lines.push('', '（没有文本输出）');
-    if (ended.detail) lines.push('', clipLine(ended.detail, 300));
-    if (this.service.state.showTools) {
-      const tools = this._toolLines(3);
-      if (tools.length > 0) lines.push('', '工具：', ...tools);
-    }
-    const text = lines.join('\n');
-    return text.length <= 3400 ? text : `${text.slice(0, 220)}…\n${text.slice(-3100)}`;
+    const answer = this._finalAnswer();
+    const kind = this.endReason?.kind ?? 'completed';
+    if (kind === 'completed') return answer || '本轮任务已完成，但没有生成文本结论。';
+    const detail = ended.detail ? `${ended.title}：${ended.detail}` : ended.title;
+    return answer ? `${answer}\n\n（${detail}）` : detail;
   }
 
   _schedule() {
@@ -424,21 +480,61 @@ class LiveTurn {
     }, LIVE_UPDATE_MS);
   }
 
+  async _updateProgressMessage({ final = false, abandonedNote = null } = {}) {
+    const channel = this.service.channel;
+    if (!channel) return false;
+    const card = this._renderProgressCard({ final, abandonedNote });
+    const text = this._renderProgressText({ final, abandonedNote });
+    if (this.messageId && this.mode === 'card' && typeof channel.updateCard === 'function') {
+      try {
+        await channel.updateCard(this.messageId, card);
+        this.lastCard = JSON.stringify(card);
+        return true;
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: progress card update failed: ${errorMessage(error)}`);
+      }
+    } else if (this.messageId && this.mode === 'text') {
+      try {
+        await channel.editMessage(this.messageId, text);
+        this.lastSent = text;
+        return true;
+      } catch (error) {
+        this.service._log('warn', `feishu-remote: progress message update failed: ${errorMessage(error)}`);
+      }
+    }
+    try {
+      await this.service._sendTextTo(this.chatId, text);
+      return true;
+    } catch (error) {
+      this.service._log('warn', `feishu-remote: progress fallback message failed: ${errorMessage(error)}`);
+      return false;
+    }
+  }
+
   _enqueueEdit() {
     if (this.closed) return;
-    const text = this._renderLive();
-    if (text === this.lastSent) return;
+    const card = this._renderProgressCard();
+    const cardJson = JSON.stringify(card);
+    const text = this._renderProgressText();
+    const unchanged = this.mode === 'text' ? text === this.lastSent : cardJson === this.lastCard;
+    if (unchanged) return;
     this.chain = this.chain.then(async () => {
       if (this.closed) return;
       await this.ready;
       const channel = this.service.channel;
       if (!this.messageId || !channel) return;
-      if (text === this.lastSent) return;
       try {
-        await channel.editMessage(this.messageId, text);
-        this.lastSent = text;
+        if (this.mode === 'text') {
+          if (text === this.lastSent) return;
+          await channel.editMessage(this.messageId, text);
+          this.lastSent = text;
+        } else {
+          if (cardJson === this.lastCard || typeof channel.updateCard !== 'function') return;
+          await channel.updateCard(this.messageId, card);
+          this.lastCard = cardJson;
+        }
       } catch (error) {
-        this.service._log('warn', `feishu-remote: live card update failed: ${errorMessage(error)}`);
+        this.service._log('warn', `feishu-remote: progress update failed: ${errorMessage(error)}`);
       }
     }).catch(() => {});
   }
@@ -446,6 +542,7 @@ class LiveTurn {
   async finish(reason) {
     if (this.closed) return;
     this.endReason = reason;
+    this.finishedAt = Date.now();
     this.closed = true;
     if (this.timer !== null) {
       clearTimeout(this.timer);
@@ -453,59 +550,28 @@ class LiveTurn {
     }
     await this.ready;
     await this.chain;
-    const channel = this.service.channel;
-    if (!channel) return;
-    const finalText = this._renderFinal();
-    if (this.messageId) {
-      try {
-        await channel.editMessage(this.messageId, finalText);
-        this.lastSent = finalText;
-      } catch (error) {
-        this.service._log('warn', `feishu-remote: final card edit failed: ${errorMessage(error)}`);
-        try {
-          await this.service._sendTextTo(this.chatId, finalText);
-        } catch (fallbackError) {
-          this.service._log('warn', `feishu-remote: final card fallback failed: ${errorMessage(fallbackError)}`);
-        }
-      }
-    } else {
-      const combined = this._combinedText();
-      const fallback = combined && combined.length > 0
-        ? `${finalText}\n\n${combined}`
-        : finalText;
-      try {
-        await this.service._sendTextTo(this.chatId, fallback);
-      } catch (error) {
-        this.service._log('warn', `feishu-remote: final message failed: ${errorMessage(error)}`);
-      }
-      return;
-    }
-    const combined = this._combinedText();
-    if (combined.length > FINAL_CARD_LIMIT) {
-      try {
-        await this.service._sendTextTo(this.chatId, `完整内容：\n\n${combined}`);
-      } catch (error) {
-        this.service._log('warn', `feishu-remote: long answer fallback failed: ${errorMessage(error)}`);
-      }
+    if (!this.service.channel) return;
+    await this._updateProgressMessage({ final: true });
+    const finalText = this._finalMessageText();
+    try {
+      await this.service._sendTextTo(this.chatId, finalText);
+    } catch (error) {
+      this.service._log('warn', `feishu-remote: final conclusion message failed: ${errorMessage(error)}`);
     }
   }
 
   async abandon(note) {
     if (this.closed) return;
     this.closed = true;
+    this.finishedAt = Date.now();
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
     await this.ready;
     await this.chain;
-    const channel = this.service.channel;
-    if (!channel || !this.messageId) return;
-    try {
-      await channel.editMessage(this.messageId, `${this._header()}\n\n${note}`);
-    } catch {
-      // The bot may already be offline; leaving the last visible state is fine.
-    }
+    if (!this.service.channel) return;
+    await this._updateProgressMessage({ final: true, abandonedNote: note });
   }
 }
 
@@ -1233,15 +1299,39 @@ class FeishuRemoteService extends Service {
     }, 3000);
   }
 
-  async _titleForCard(sessionId) {
+  async _liveMetaForSession(sessionId) {
+    let selection = null;
+    let permission = null;
     try {
       const projections = await this.ctx.sessionController.projections({ sessionId }, this._signal(5000));
-      const title = projections?.values?.title;
-      if (typeof title === 'string' && title.trim()) return title.trim();
+      const values = projections?.values ?? {};
+      selection = selectionOfProjection(values);
+      if (typeof values.permissions?.currentValue === 'string' && values.permissions.currentValue) {
+        permission = values.permissions.currentValue;
+      }
     } catch {
-      // Fall back to the short id in the card header.
+      // Fall back to the catalog default and raw permission label.
     }
-    return '';
+    const catalog = await this._getCatalog();
+    if (selection === null && catalog?.default) {
+      selection = {
+        provider: catalog.default.provider,
+        model: catalog.default.model,
+        ...(typeof catalog.default.reasoningEffort === 'string'
+          ? { reasoningEffort: catalog.default.reasoningEffort }
+          : {}),
+      };
+    }
+    const labels = this._selectionLabel(selection, catalog);
+    const permissionCatalog = this._permissionCatalog();
+    const option = permission
+      ? permissionCatalog?.options?.find(item => item.value === permission)
+      : null;
+    return {
+      modelName: labels.modelName ?? labels.modelLabel ?? '未选择',
+      effortLabel: labels.effortLabel ?? '—',
+      permissionLabel: permission ? (option?.name ?? permission) : '—',
+    };
   }
 
   async _onFollowSnapshot(sessionId, frame, generation, signal) {
@@ -1283,11 +1373,12 @@ class FeishuRemoteService extends Service {
       turn = activeAttempt?.turn ?? observedMaxTurn ?? null;
     }
     if (turn === null) turn = 0;
+    const meta = await this._liveMetaForSession(sessionId);
     const tracker = new LiveTurn(this, {
       sessionId,
       turn,
-      title: await this._titleForCard(sessionId),
       chatId: this._deliveryTarget(),
+      ...meta,
     });
     this.liveTurns.set(String(turn), tracker);
     if (openStart >= 0) {
@@ -1308,11 +1399,12 @@ class FeishuRemoteService extends Service {
       const turn = event.data?.turn ?? 0;
       if (this.liveTurns.has(String(turn))) return;
       if (!this._canDeliver()) return;
+      const meta = await this._liveMetaForSession(sessionId);
       const tracker = new LiveTurn(this, {
         sessionId,
         turn,
-        title: await this._titleForCard(sessionId),
         chatId: this._deliveryTarget(),
+        ...meta,
       });
       this.liveTurns.set(String(turn), tracker);
       await tracker.start();
@@ -1442,6 +1534,12 @@ class FeishuRemoteService extends Service {
     if (!this.channel) throw new Error('飞书机器人未连接');
     if (!target) throw new Error('尚未绑定控制用户');
     return this.channel.send(target, { text }, undefined);
+  }
+
+  async _sendCardTo(target, card) {
+    if (!this.channel) throw new Error('飞书机器人未连接');
+    if (!target) throw new Error('尚未绑定控制用户');
+    return this.channel.send(target, { card }, undefined);
   }
 
   async _trySendTo(target, text) {
