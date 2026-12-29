@@ -31,7 +31,7 @@ Clearing the local credentials also cancels any pending QR setup, stops the bot,
 
 ## Message rendering
 
-- Each turn starts with a compact interactive progress card showing elapsed time, the current model, reasoning effort, permission, and stages (received → analyzing → running tools → preparing the conclusion).
+- Each turn starts with a compact interactive progress card showing the workspace, conversation, elapsed time, current model, reasoning effort, permission, and stages (received → analyzing → running tools → preparing the conclusion).
 - The card does not stream the assistant text, full reasoning, or raw tool output. Tool names and a brief reasoning summary can be toggled under Runtime settings.
 - On completion the card turns green and says「最终结果见下一条消息」, then the final conclusion arrives as a separate message. Cancellation, errors, and output-limit endings recolor the card and send a result note as the next message.
 - If Feishu rejects the interactive card, the plugin falls back to a plain-text progress message while still sending the final conclusion separately.

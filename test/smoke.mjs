@@ -314,6 +314,8 @@ const liveId = channel.sent.at(-1).id;
 assert.equal(channel.sent.at(-1).kind, 'card');
 const liveIntro = cardText(channel.sent.at(-1).card);
 assert.match(liveIntro, /Test bot 正在执行/);
+assert.match(liveIntro, /工作区：Test workspace/);
+assert.match(liveIntro, /对话：New conversation/);
 assert.match(liveIntro, /模型：Model One/);
 assert.match(liveIntro, /思考强度：Max/);
 assert.match(liveIntro, /权限：danger-full-access/);
@@ -347,6 +349,8 @@ assert.equal(finalCardMessage.kind, 'card');
 const finalCard = cardText(finalCardMessage.card);
 assert.match(finalCard, /Test bot 任务已完成/);
 assert.match(finalCard, /最终结果见下一条消息/);
+assert.match(finalCard, /工作区：Test workspace/);
+assert.match(finalCard, /对话：New conversation/);
 assert.match(finalCard, /模型：Model One/);
 assert.match(finalCard, /思考强度：Max/);
 assert.match(finalCard, /权限：danger-full-access/);
@@ -512,6 +516,8 @@ await new Promise(resolve => setTimeout(resolve, 20));
 assert.equal(syncChannel.sent.length, 1);
 assert.equal(syncChannel.sent[0].kind, 'card');
 assert.match(cardText(syncChannel.sent[0].card), /Test bot 正在执行/);
+assert.match(cardText(syncChannel.sent[0].card), /工作区：Test workspace/);
+assert.match(cardText(syncChannel.sent[0].card), /对话：New conversation/);
 assert.doesNotMatch(cardText(syncChannel.sent[0].card), /来自飞书的消息|PC 输入/);
 await syncService._onSessionEvent('sess-2', {
   type: 'assistant/message', data: { turn: 2, step: 0, message: { content: [{ type: 'text', text: '飞书回答' }] } },

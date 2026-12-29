@@ -166,11 +166,15 @@ function isOrdinarySessionRow(row) {
  * progress-card-plus-conclusion chat experience.
  */
 class LiveTurn {
-  constructor(service, { sessionId, turn, chatId, modelName, effortLabel, permissionLabel }) {
+  constructor(service, {
+    sessionId, turn, chatId, workspaceTitle, sessionTitle, modelName, effortLabel, permissionLabel,
+  }) {
     this.service = service;
     this.sessionId = sessionId;
     this.turn = turn;
     this.chatId = chatId;
+    this.workspaceTitle = workspaceTitle || '—';
+    this.sessionTitle = sessionTitle || shortId(sessionId);
     this.modelName = modelName || '—';
     this.effortLabel = effortLabel || '—';
     this.permissionLabel = permissionLabel || '—';
@@ -492,6 +496,8 @@ class LiveTurn {
   _progressBody(final, abandonedNote) {
     const elapsed = Math.max(0, (this.finishedAt ?? Date.now()) - this.startedAt);
     const meta = [
+      `工作区：${this.workspaceTitle}`,
+      `对话：${this.sessionTitle}`,
       `耗时：${formatDuration(elapsed) || '0 秒'}`,
       `模型：${this.modelName}`,
       `思考强度：${this.effortLabel}`,
@@ -1383,6 +1389,7 @@ class FeishuRemoteService extends Service {
   async _liveMetaForSession(sessionId) {
     let selection = null;
     let permission = null;
+    let sessionTitle = '';
     try {
       const projections = await this.ctx.sessionController.projections({ sessionId }, this._signal(5000));
       const values = projections?.values ?? {};
@@ -1390,8 +1397,40 @@ class FeishuRemoteService extends Service {
       if (typeof values.permissions?.currentValue === 'string' && values.permissions.currentValue) {
         permission = values.permissions.currentValue;
       }
+      if (typeof values.title === 'string' && values.title.trim()) {
+        sessionTitle = values.title.trim();
+      }
     } catch {
       // Fall back to the catalog default and raw permission label.
+    }
+    let workspaceId = '';
+    let workspaceTitle = '';
+    try {
+      const workspace = this.ctx.workspaceRegistry.resolveBySession?.(sessionId);
+      if (workspace?.id) workspaceId = String(workspace.id);
+      if (typeof workspace?.title === 'string' && workspace.title.trim()) {
+        workspaceTitle = workspace.title.trim();
+      }
+    } catch {
+      // Fall through to the session list.
+    }
+    if (!workspaceId || !sessionTitle) {
+      try {
+        const rows = await this._normalSessions();
+        const row = rows.find(item => item.sessionId === sessionId);
+        if (!sessionTitle && row?.title) sessionTitle = row.title;
+        if (!workspaceId && row?.workspaceId) workspaceId = row.workspaceId;
+      } catch {
+        // Leave the labels as unknown below.
+      }
+    }
+    if (!workspaceTitle && workspaceId) {
+      const workspace = this._listWorkspaces().find(item => item.id === workspaceId);
+      if (workspace?.title) workspaceTitle = workspace.title;
+    }
+    if (!workspaceTitle && this.state.currentSessionId === sessionId && this.state.currentWorkspaceId) {
+      const workspace = this._listWorkspaces().find(item => item.id === this.state.currentWorkspaceId);
+      if (workspace?.title) workspaceTitle = workspace.title;
     }
     const catalog = await this._getCatalog();
     if (selection === null && catalog?.default) {
@@ -1409,6 +1448,8 @@ class FeishuRemoteService extends Service {
       ? permissionCatalog?.options?.find(item => item.value === permission)
       : null;
     return {
+      workspaceTitle: workspaceTitle || workspaceId || '—',
+      sessionTitle: sessionTitle || shortId(sessionId),
       modelName: labels.modelName ?? labels.modelLabel ?? '未选择',
       effortLabel: labels.effortLabel ?? '—',
       permissionLabel: permission ? (option?.name ?? permission) : '—',
