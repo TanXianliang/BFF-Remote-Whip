@@ -119,6 +119,29 @@ window.__ModuleLoader__.load({
   font-weight: 600;
   letter-spacing: 4px;
 }
+.fr-qr-wrap { display: flex; justify-content: center; padding: 10px 0 6px; }
+.fr-qr {
+  display: block;
+  width: min(240px, 100%);
+  height: auto;
+  aspect-ratio: 1;
+  padding: 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 12px;
+  background: #fff;
+}
+.fr-qr-pending {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 240px;
+  max-width: 100%;
+  aspect-ratio: 1;
+  margin: 10px auto 6px;
+  border: 1px dashed var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
 .fr-banner {
   border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 9px;
@@ -131,6 +154,7 @@ window.__ModuleLoader__.load({
 }
 .fr-banner.fr-error { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
 .fr-banner.fr-success { color: var(--dsw-alias-state-success-primary); }
+.fr-banner.fr-warning { color: var(--dsw-alias-state-warn-primary); border-color: var(--dsw-alias-state-warn-primary); }
 .fr-check { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; cursor: pointer; }
 .fr-check input { margin: 3px 0 0; accent-color: var(--dsw-alias-brand-primary); }
 .fr-command-row {
@@ -372,6 +396,7 @@ window.__ModuleLoader__.load({
         const sessions = snap.sessions || [];
         const configured = bot.configured;
         const isBusy = busy !== '';
+        const qrSession = snap.qr || null;
         const modelChoices = [];
         for (const group of snap.models?.groups ?? []) {
           for (const model of group.models ?? []) {
@@ -454,7 +479,7 @@ window.__ModuleLoader__.load({
         };
 
         const clearCredentials = async () => {
-          if (!window.confirm('清除本机保存的飞书 App ID 和 App Secret，并关闭机器人？')) return;
+          if (!window.confirm('清除本机保存的飞书 App ID 和 App Secret、关闭机器人并解除控制用户绑定？')) return;
           const result = await act('clear', () => call('clearCredentials'), '已清除本机凭据');
           if (result !== undefined) {
             setEditing(false);
@@ -467,6 +492,14 @@ window.__ModuleLoader__.load({
         const beginBinding = async () => {
           const result = await act('bind', () => call('beginBinding'));
           if (result?.ok) setNotice(`绑定码已生成，请在飞书私聊中发送 /bind ${result.code}`);
+        };
+
+        const startQrSetup = async () => {
+          await act('qr-start', () => call('startQrSetup'));
+        };
+
+        const cancelQrSetup = async () => {
+          await act('qr-cancel', () => call('cancelQrSetup'), '已取消扫码');
         };
 
         const changeWorkspace = async (workspaceId) => {
@@ -519,6 +552,59 @@ window.__ModuleLoader__.load({
           statusText = bot.connecting ? '正在连接' : '未连接';
         }
 
+        const qrActive = Boolean(qrSession && (qrSession.status === 'starting' || qrSession.status === 'waiting'));
+        const showQrCard = !configured || qrActive || Boolean(qrSession && (qrSession.status === 'success' || qrSession.status === 'error'));
+        let qrCard = null;
+        if (showQrCard) {
+          let qrBody;
+          if (qrActive) {
+            qrBody = h(React.Fragment, null,
+              qrSession.image
+                ? h('div', { className: 'fr-qr-wrap' },
+                    h('img', { className: 'fr-qr', src: qrSession.image, alt: '飞书扫码创建机器人' }))
+                : h('div', { className: 'fr-qr-pending' },
+                    qrSession.status === 'starting' ? '正在生成二维码…' : '正在准备二维码…'),
+              h('p', { className: 'fr-hint', style: { textAlign: 'center' } },
+                qrSession.expiresAt
+                  ? `请用飞书扫描二维码并在手机上确认创建。二维码剩余：${formatTimeLeft(qrSession.expiresAt)}`
+                  : '请用飞书扫描二维码，在手机上确认创建机器人。'),
+              h('div', { className: 'fr-actions', style: { justifyContent: 'center' } },
+                h(Button, { disabled: isBusy, onClick: cancelQrSetup },
+                  busy === 'qr-cancel' ? '取消中…' : '取消扫码')),
+            );
+          } else if (qrSession && qrSession.status === 'success') {
+            qrBody = h(React.Fragment, null,
+              h('p', { className: 'fr-hint', style: { marginTop: 0 } },
+                bot.enabled
+                  ? '扫码创建成功，机器人已自动保存并启用。打开飞书找到「大肥鱼远程鞭打」私聊，发送 /status 或直接发消息。'
+                  : '扫码创建成功，应用凭据已保存。'),
+              qrSession.warning
+                ? h('div', { className: 'fr-banner fr-warning', role: 'status' }, qrSession.warning)
+                : null,
+              qrSession.warning && !bot.enabled
+                ? h('p', { className: 'fr-hint' }, '在飞书开发者后台完成长连接和权限配置后，回到这里点击「启用机器人」。')
+                : null,
+            );
+          } else if (qrSession && qrSession.status === 'error') {
+            qrBody = h(React.Fragment, null,
+              h('div', { className: 'fr-banner fr-error', role: 'alert' }, qrSession.error || '扫码创建失败'),
+              h('div', { className: 'fr-actions' },
+                h(Button, { kind: 'primary', disabled: isBusy, onClick: startQrSetup },
+                  busy === 'qr-start' ? '正在生成…' : '重新扫码')),
+            );
+          } else {
+            qrBody = h(React.Fragment, null,
+              h('p', { className: 'fr-hint', style: { marginTop: 0 } },
+                '使用飞书官方设备授权流程创建机器人。手机扫码确认后，会自动保存 App ID / App Secret、绑定你的飞书账号，并尝试开启长连接。'),
+              h('div', { className: 'fr-actions', style: { marginTop: '12px' } },
+                h(Button, { kind: 'primary', disabled: isBusy, onClick: startQrSetup },
+                  busy === 'qr-start' ? '正在生成…' : '扫码创建机器人')),
+              h('p', { className: 'fr-hint' }, '需要在飞书里确认应用权限；若自动配置失败，面板会提示到开发者后台手动开启长连接。'),
+            );
+          }
+          qrCard = h(Card, { title: '扫码创建机器人' }, qrBody);
+        }
+
         const connectionTab = h(React.Fragment, null,
           h(Card, { title: '机器人状态' },
             h('div', { className: 'fr-between' },
@@ -546,6 +632,7 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
+          qrCard,
           h(Card, { title: '连接凭据' },
             configured && !editing
               ? h(React.Fragment, null,

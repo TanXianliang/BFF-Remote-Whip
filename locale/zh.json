@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "大肥鱼远程鞭打",
-    "description": "大肥鱼远程鞭打（Big Fat Fish Remote Whip，BFF-RW）：把绑定的飞书私聊接入本地 DSH 会话，选择工作区和对话、新建对话、发送消息、实时查看进度，并切换模型、思考强度和权限预设。",
+    "description": "大肥鱼远程鞭打（Big Fat Fish Remote Whip，BFF-RW）：支持用飞书扫码一键创建并绑定机器人，也可手动填写自建应用凭据；把绑定的飞书私聊接入本地 DSH 会话，选择工作区和对话、新建对话、发送消息、实时查看进度，并切换模型、思考强度和权限预设。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

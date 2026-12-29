@@ -13,6 +13,7 @@
 
 import { Service } from '@deepseek-ai/cordis';
 import * as lark from '@larksuiteoapi/node-sdk';
+import QRCode from 'qrcode';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -36,6 +37,8 @@ const FEISHU_REMOTE_METHODS = [
   'saveCredentials',
   'testConnection',
   'setEnabled',
+  'startQrSetup',
+  'cancelQrSetup',
   'clearCredentials',
   'beginBinding',
   'cancelBinding',
@@ -515,6 +518,8 @@ class FeishuRemoteService extends Service {
     this.bindInvitation = null;
     this.bindFailures = new Map();
     this.bindFailureTimes = [];
+    this.qrSession = null;
+    this.qrTask = null;
     this.watcherAbort = null;
     this.watcherGeneration = 0;
     this.watcherRetryTimer = null;
@@ -884,6 +889,7 @@ class FeishuRemoteService extends Service {
         bindExpiresAt: invitation?.expiresAt ?? null,
         lastError: this.lastError,
       },
+      qr: this._qrStatus(),
       options: {
         promptMode: this.state.promptMode,
         showTools: this.state.showTools,
@@ -1097,6 +1103,7 @@ class FeishuRemoteService extends Service {
 
   async _shutdown() {
     this.disposed = true;
+    this._cancelQrRegistration();
     this._clearReconnectTimer();
     this._clearReconnectWatchdog();
     if (this.watcherRetryTimer !== null) {
@@ -1910,6 +1917,184 @@ class FeishuRemoteService extends Service {
     await this._saveState();
   }
 
+  // ── Feishu one-click app creation (OAuth device authorization) ────────────
+
+  _cancelQrRegistration() {
+    const session = this.qrSession;
+    this.qrSession = null;
+    if (session?.controller) {
+      try {
+        session.controller.abort();
+      } catch {
+        // The registration task observes the aborted signal.
+      }
+    }
+  }
+
+  _qrStatus() {
+    const session = this.qrSession;
+    if (!session) return null;
+    if (session.status === 'success' && session.completedAt
+      && Date.now() - session.completedAt > 60000) {
+      if (this.qrSession === session) this.qrSession = null;
+      return null;
+    }
+    return {
+      status: session.status,
+      active: session.status === 'starting' || session.status === 'waiting',
+      image: session.status === 'waiting' && session.image ? session.image : null,
+      expiresAt: session.expiresAt ?? null,
+      error: session.error ?? null,
+      warning: session.warning ?? null,
+      completedAt: session.completedAt ?? null,
+    };
+  }
+
+  _qrErrorMessage(error) {
+    const code = error?.code;
+    if (code === 'access_denied') return '你已取消飞书授权。';
+    if (code === 'expired_token') return '二维码已过期，请重新生成。';
+    if (code === 'abort') return '已取消扫码。';
+    const description = error?.description ?? error?.message ?? errorMessage(error);
+    return code && description ? `${code}: ${description}` : String(description);
+  }
+
+  _registerApp(options) {
+    return lark.registerApp(options);
+  }
+
+  _qrDataUrl(text) {
+    return QRCode.toDataURL(text, {
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 320,
+      color: { dark: '#000000ff', light: '#ffffffff' },
+    });
+  }
+
+  async _configureQrApp(appId, appSecret) {
+    const client = new lark.Client({
+      appId,
+      appSecret,
+      loggerLevel: lark.LoggerLevel?.error,
+    });
+    const response = await client.application.v7.applicationConfig.patch({
+      path: { app_id: appId },
+      data: {
+        event: {
+          subscription_type: 'websocket',
+          add_events: ['im.message.receive_v1'],
+        },
+      },
+    });
+    const code = response?.code;
+    if (code !== undefined && code !== 0) {
+      throw new Error(response?.msg || `飞书接口返回错误码 ${code}`);
+    }
+  }
+
+  async _runQrRegistration(session) {
+    const signal = session.controller.signal;
+    let result;
+    try {
+      result = await this._registerApp({
+        signal,
+        source: 'bff-remote-whip',
+        createOnly: true,
+        appPreset: {
+          name: '大肥鱼远程鞭打',
+          desc: '通过飞书实时鞭打本地的大肥鱼，不让大肥鱼吃白饭',
+        },
+        addons: {
+          scopes: {
+            tenant: ['im:message:send_as_bot', 'im:message:p2p_msg:readonly'],
+          },
+          events: {
+            items: { tenant: ['im.message.receive_v1'] },
+          },
+        },
+        onQRCodeReady: (info) => {
+          if (this.qrSession !== session || signal.aborted) return;
+          session.status = 'waiting';
+          session.expiresAt = Date.now() + Math.max(1, Number(info?.expireIn) || 600) * 1000;
+          const url = String(info?.url ?? '');
+          void this._qrDataUrl(url).then((image) => {
+            if (this.qrSession === session && !signal.aborted) session.image = image;
+          }).catch((error) => {
+            if (this.qrSession !== session) return;
+            session.status = 'error';
+            session.error = `二维码生成失败：${errorMessage(error)}`;
+            session.image = null;
+            session.controller?.abort();
+          });
+        },
+      });
+    } catch (error) {
+      if (this.qrSession !== session) return;
+      if (signal.aborted) {
+        if (session.status !== 'error') this.qrSession = null;
+        return;
+      }
+      session.status = 'error';
+      session.error = this._qrErrorMessage(error);
+      session.image = null;
+      session.expiresAt = null;
+      session.controller = null;
+      return;
+    }
+    if (this.qrSession !== session || signal.aborted) return;
+    session.controller = null;
+    await this._completeQrRegistration(session, result);
+  }
+
+  async _completeQrRegistration(session, result) {
+    const appId = typeof result?.client_id === 'string' ? result.client_id.trim() : '';
+    const appSecret = typeof result?.client_secret === 'string' ? result.client_secret.trim() : '';
+    if (!appId || !appSecret) {
+      session.status = 'error';
+      session.error = '飞书没有返回应用凭据，请重新扫码。';
+      return;
+    }
+    if (this.channel !== null) await this._stopBot();
+    await this._saveCredentials(appId, appSecret);
+    let warning = null;
+    const openId = result?.user_info?.open_id;
+    // A QR-created app is a new Feishu app, so every open_id / chat_id from
+    // the previous app is invalid. Always reset the binding before recording
+    // the scanner, otherwise a missing user_info would leave a stale owner.
+    this.state.ownerOpenId = null;
+    this.state.ownerChatId = null;
+    this.bindInvitation = null;
+    if (typeof openId === 'string' && openId.length > 0) {
+      this.state.ownerOpenId = openId;
+    } else {
+      warning = '飞书没有返回扫码用户的 open_id，请在下方生成绑定码并发送 /bind <绑定码>。';
+    }
+    let subscriptionConfigured = false;
+    try {
+      await this._configureQrApp(appId, appSecret);
+      subscriptionConfigured = true;
+    } catch (error) {
+      warning = [
+        warning,
+        `应用已创建并保存凭据，但未能自动开启事件长连接：${errorMessage(error)}。请到飞书开发者后台为该应用开启「使用长连接接收事件」并订阅 im.message.receive_v1，确认私聊消息发送权限后再点击启用机器人。`,
+      ].filter(Boolean).join('\n');
+    }
+    this.state.enabled = subscriptionConfigured;
+    await this._saveState();
+    session.status = 'success';
+    session.warning = warning;
+    session.error = null;
+    session.image = null;
+    session.expiresAt = null;
+    session.completedAt = Date.now();
+    this.bindFailureTimes = [];
+    if (subscriptionConfigured) {
+      this._applyChannelPolicy();
+      void this._connectBot();
+    }
+  }
+
   // ── Owner-only Remote methods used by client.js ───────────────────────────
 
   _remoteOwnerOnly() {
@@ -1929,12 +2114,51 @@ class FeishuRemoteService extends Service {
     }
   }
 
+  async startQrSetup() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    try {
+      if (this.qrSession && (this.qrSession.status === 'starting' || this.qrSession.status === 'waiting')) {
+        return { ok: true };
+      }
+      this._cancelQrRegistration();
+      const controller = new AbortController();
+      const session = {
+        status: 'starting',
+        image: null,
+        expiresAt: null,
+        error: null,
+        warning: null,
+        completedAt: null,
+        controller,
+      };
+      this.qrSession = session;
+      this.qrTask = this._runQrRegistration(session).catch((error) => {
+        if (this.qrSession === session) {
+          session.status = 'error';
+          session.error = this._qrErrorMessage(error);
+          session.controller = null;
+        }
+        this._log('warn', `feishu-remote: QR setup failed: ${errorMessage(error)}`);
+      });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  async cancelQrSetup() {
+    if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
+    this._cancelQrRegistration();
+    return { ok: true };
+  }
+
   async saveCredentials(request) {
     if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
     try {
       const appId = String(request?.appId ?? '').trim();
       const appSecret = String(request?.appSecret ?? '').trim();
       if (!appId || !appSecret) throw new Error('App ID 和 App Secret 都不能为空');
+      this._cancelQrRegistration();
       await this._saveCredentials(appId, appSecret);
       if (this.state.enabled) {
         if (this.channel !== null) await this._stopBot();
@@ -1994,7 +2218,15 @@ class FeishuRemoteService extends Service {
   async clearCredentials() {
     if (!this._remoteOwnerOnly()) return { ok: false, error: '仅允许 DSH 本机 owner 调用' };
     try {
+      this._cancelQrRegistration();
       this.state.enabled = false;
+      // open_id is scoped to one Feishu app. Dropping the credentials makes
+      // the old owner binding meaningless, and keeping it would prevent the
+      // next app (for example one created by scanning again) from binding.
+      this.state.ownerOpenId = null;
+      this.state.ownerChatId = null;
+      this.bindInvitation = null;
+      this.bindFailureTimes = [];
       await this._saveState();
       await this._stopBot();
       await this._deleteCredentials();

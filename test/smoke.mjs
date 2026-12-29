@@ -391,5 +391,120 @@ const denied = await service.status();
 assert.equal(denied.ok, false);
 delete ctx.invocation;
 
+// QR setup: the official device-authorization flow yields a scannable image,
+// and a successful scan stores the app, binds the scanner, and connects.
+const rawQrImage = await service._qrDataUrl('https://accounts.feishu.cn/?code=smoke');
+assert.match(rawQrImage, /^data:image\/png;base64,/);
+assert.ok(rawQrImage.length > 1000);
+
+const qrService = new FeishuRemoteService(ctx);
+qrService.statePath = path.join(tempDir, 'qr-state.json');
+let releaseQrRegistration;
+let qrOptions;
+const qrConfigureCalls = [];
+let qrConnectCalls = 0;
+qrService._qrDataUrl = async () => 'data:image/png;base64,qr-smoke';
+qrService._registerApp = async (options) => {
+  qrOptions = options;
+  options.onQRCodeReady({ url: 'https://accounts.feishu.cn/?code=qr-smoke', expireIn: 300 });
+  await new Promise(resolve => { releaseQrRegistration = resolve; });
+  return {
+    client_id: 'cli_qr_smoke',
+    client_secret: 'qr-secret-smoke',
+    user_info: { open_id: 'ou_qr_owner' },
+  };
+};
+qrService._configureQrApp = async (appId, appSecret) => {
+  qrConfigureCalls.push({ appId, appSecret });
+};
+qrService._connectBot = async () => { qrConnectCalls += 1; };
+
+assert.equal((await qrService.startQrSetup()).ok, true);
+await new Promise(resolve => setTimeout(resolve, 20));
+const qrWaiting = await qrService.status();
+assert.equal(qrWaiting.qr.status, 'waiting');
+assert.equal(qrWaiting.qr.active, true);
+assert.equal(qrWaiting.qr.image, 'data:image/png;base64,qr-smoke');
+assert.ok(qrWaiting.qr.expiresAt > Date.now());
+assert.equal(qrOptions.createOnly, true);
+assert.equal(qrOptions.source, 'bff-remote-whip');
+assert.equal(qrOptions.appPreset.name, '大肥鱼远程鞭打');
+assert.deepEqual(qrOptions.addons.scopes.tenant, ['im:message:send_as_bot', 'im:message:p2p_msg:readonly']);
+assert.deepEqual(qrOptions.addons.events.items.tenant, ['im.message.receive_v1']);
+
+releaseQrRegistration();
+await qrService.qrTask;
+const qrDone = await qrService.status();
+assert.equal(qrDone.qr.status, 'success');
+assert.equal(qrDone.qr.active, false);
+assert.equal(qrDone.qr.image, null);
+assert.equal(qrDone.qr.warning, null);
+assert.equal(qrDone.bot.configured, true);
+assert.equal(qrDone.bot.enabled, true);
+assert.equal(qrDone.bot.ownerBound, true);
+assert.equal(qrService.appId, 'cli_qr_smoke');
+assert.equal(qrService.appSecret, 'qr-secret-smoke');
+assert.equal(qrService.state.ownerOpenId, 'ou_qr_owner');
+assert.equal(qrService.state.ownerChatId, null);
+assert.deepEqual(qrConfigureCalls, [{ appId: 'cli_qr_smoke', appSecret: 'qr-secret-smoke' }]);
+assert.equal(qrConnectCalls, 1);
+
+// Clearing the local app credentials must drop the app-scoped owner binding.
+await qrService.clearCredentials();
+assert.equal(qrService.appId, '');
+assert.equal(qrService.state.ownerOpenId, null);
+assert.equal(qrService.state.ownerChatId, null);
+assert.equal(qrService.state.enabled, false);
+
+// If Feishu refuses automatic subscription configuration, the credentials and
+// scanner binding stay saved, but the bot remains disabled with a warning.
+const qrWarnService = new FeishuRemoteService(ctx);
+qrWarnService.statePath = path.join(tempDir, 'qr-warn-state.json');
+let qrWarnConnectCalls = 0;
+qrWarnService._qrDataUrl = async () => 'data:image/png;base64,qr-warn';
+qrWarnService._registerApp = async (options) => {
+  options.onQRCodeReady({ url: 'https://accounts.feishu.cn/?code=qr-warn', expireIn: 300 });
+  return {
+    client_id: 'cli_qr_warn',
+    client_secret: 'qr-warn-secret',
+    user_info: { open_id: 'ou_qr_warn' },
+  };
+};
+qrWarnService._configureQrApp = async () => { throw new Error('subscription patch denied'); };
+qrWarnService._connectBot = async () => { qrWarnConnectCalls += 1; };
+assert.equal((await qrWarnService.startQrSetup()).ok, true);
+await qrWarnService.qrTask;
+const qrWarnStatus = await qrWarnService.status();
+assert.equal(qrWarnStatus.qr.status, 'success');
+assert.match(qrWarnStatus.qr.warning, /未能自动开启事件长连接/);
+assert.match(qrWarnStatus.qr.warning, /subscription patch denied/);
+assert.equal(qrWarnStatus.bot.configured, true);
+assert.equal(qrWarnStatus.bot.enabled, false);
+assert.equal(qrWarnStatus.bot.ownerBound, true);
+assert.equal(qrWarnService.state.ownerOpenId, 'ou_qr_warn');
+assert.equal(qrWarnService.state.enabled, false);
+assert.equal(qrWarnConnectCalls, 0);
+
+// Cancelling aborts the SDK polling and clears the pending QR session.
+const qrCancelService = new FeishuRemoteService(ctx);
+qrCancelService.statePath = path.join(tempDir, 'qr-cancel-state.json');
+qrCancelService._qrDataUrl = async () => 'data:image/png;base64,qr-cancel';
+qrCancelService._registerApp = async (options) => {
+  options.onQRCodeReady({ url: 'https://accounts.feishu.cn/?code=qr-cancel', expireIn: 300 });
+  return new Promise((_resolve, reject) => {
+    options.signal.addEventListener('abort', () => {
+      reject(Object.assign(new Error('aborted'), { code: 'abort' }));
+    }, { once: true });
+  });
+};
+assert.equal((await qrCancelService.startQrSetup()).ok, true);
+await new Promise(resolve => setTimeout(resolve, 20));
+assert.equal((await qrCancelService.status()).qr.status, 'waiting');
+assert.equal((await qrCancelService.cancelQrSetup()).ok, true);
+await qrCancelService.qrTask;
+assert.equal((await qrCancelService.status()).qr, null);
+assert.equal(qrCancelService.state.ownerOpenId, null);
+assert.equal(qrCancelService.appId, '');
+
 await rm(tempDir, { recursive: true, force: true });
 console.log('smoke OK');

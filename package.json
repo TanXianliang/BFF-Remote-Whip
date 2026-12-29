@@ -43,7 +43,8 @@
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.3.0",
-    "@larksuiteoapi/node-sdk": "1.78.0"
+    "@larksuiteoapi/node-sdk": "1.78.0",
+    "qrcode": "1.5.4"
   },
   "engines": {
     "dsh": "^0.4.0-rc.1"
